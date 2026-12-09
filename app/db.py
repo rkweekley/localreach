@@ -137,6 +137,17 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("research_queue", "campaign_id", "TEXT"),
     ("research_queue", "business_id", "TEXT"),
     ("research_queue", "payload", "TEXT"),
+    # --- contact provenance ledger (LR-01) -----------------------------------
+    # A contact is only as good as the story behind it. These four columns say
+    # where the row came from, the page that printed it, how sure we are, and
+    # what the last check concluded. `verified_at` already exists on the table,
+    # so only the new columns are migrated. `source` and `verify_status` are
+    # NOT NULL with constant defaults, so legacy rows - and any insert path that
+    # forgets them - land on 'unknown'/'unverified' instead of NULL.
+    ("contacts", "source", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("contacts", "source_url", "TEXT"),
+    ("contacts", "confidence", "INTEGER CHECK (confidence IS NULL OR (confidence BETWEEN 0 AND 100))"),
+    ("contacts", "verify_status", "TEXT NOT NULL DEFAULT 'unverified'"),
 ]
 
 
@@ -164,6 +175,141 @@ def init_db() -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# --- contact provenance (LR-01) --------------------------------------------
+# The product rule is evidence-or-nothing: a signal without evidence is not a
+# signal, and a contact without an account of its origin is not a lead. A blank
+# column cannot answer "found, guessed, or imported?", so every row records it.
+UNKNOWN_SOURCE = "unknown"
+VERIFY_STATUSES = frozenset({"verified", "risky", "invalid", "unverified"})
+_BLANK_SOURCES = frozenset({"", "unknown", "none", "null", "n/a", "na", "?", "-"})
+_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
+
+
+def _clean_source(source: str | None) -> str:
+    """Normalise a source label; anything blank or meaningless becomes 'unknown'."""
+    raw = str(source or "").strip().lower()
+    if raw in _BLANK_SOURCES:
+        return UNKNOWN_SOURCE
+    if not _SOURCE_RE.match(raw):
+        raise ValueError(
+            "source must be a short slug such as 'website', 'import' or 'guessed'; "
+            f"got {source!r}"
+        )
+    return raw
+
+
+def _clean_confidence(confidence: int | None) -> int | None:
+    if confidence is None:
+        return None
+    # bool is an int in Python; counting True as 1% confident would bury a
+    # caller bug in the ledger, so refuse it.
+    if isinstance(confidence, bool) or not isinstance(confidence, int):
+        raise ValueError(f"confidence must be an int 0-100 or None, got {confidence!r}")
+    if not 0 <= confidence <= 100:
+        raise ValueError(f"confidence must be between 0 and 100, got {confidence}")
+    return confidence
+
+
+def _clean_source_url(source_url: str | None) -> str | None:
+    value = str(source_url).strip() if source_url is not None else ""
+    if not value:
+        return None
+    if not value.lower().startswith(("http://", "https://")):
+        raise ValueError(f"source_url must be an http(s) URL, got {source_url!r}")
+    return value
+
+
+def _clean_verify_status(status: str | None) -> str:
+    value = str(status or "").strip().lower()
+    if value not in VERIFY_STATUSES:
+        raise ValueError(
+            f"verify_status must be one of {sorted(VERIFY_STATUSES)}, got {status!r}"
+        )
+    return value
+
+
+def record_contact_provenance(
+    conn: sqlite3.Connection,
+    contact_id: str,
+    *,
+    source: str | None = None,
+    source_url: str | None = None,
+    confidence: int | None = None,
+    verify_status: str | None = None,
+    verified_at: str | None = None,
+) -> dict:
+    """Record how a contact was produced, and return the updated contact row.
+
+    Omitted arguments patch the row rather than clearing it, so a verification
+    pass can stamp `verify_status` without erasing the URL that proves where the
+    address came from. Passing a blank source (or 'unknown') explicitly is a
+    downgrade: the evidence that no longer applies is dropped with it.
+
+    Nothing is invented. An address with no account of its origin is stored as
+    `source='unknown'`, and a caller that tries to attach a URL or a confidence
+    score to such a row gets ValueError instead of a contradiction in the
+    ledger. An unknown `contact_id` raises KeyError. The caller commits - this
+    layer has never owned transactions.
+    """
+    row = conn.execute(
+        "SELECT source, source_url, confidence, verify_status, verified_at"
+        "  FROM contacts WHERE id = ?",
+        (contact_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"contact {contact_id!r} does not exist")
+    current = dict(row)
+
+    explicit_source = _clean_source(source) if source is not None else None
+    if explicit_source == UNKNOWN_SOURCE:
+        if source_url is not None or confidence is not None:
+            raise ValueError(
+                "source 'unknown' cannot carry a source_url or confidence: that would "
+                "fabricate the evidence this ledger exists to record"
+            )
+        new_source, new_url, new_confidence = UNKNOWN_SOURCE, None, None
+    else:
+        new_source = explicit_source or current["source"] or UNKNOWN_SOURCE
+        new_url = (
+            _clean_source_url(source_url)
+            if source_url is not None
+            else current["source_url"]
+        )
+        new_confidence = (
+            _clean_confidence(confidence)
+            if confidence is not None
+            else current["confidence"]
+        )
+
+    if new_source == UNKNOWN_SOURCE and (new_url or new_confidence is not None):
+        raise ValueError(
+            "a contact with source 'unknown' cannot carry a source_url or confidence; "
+            "record the real source (for example 'website') first"
+        )
+
+    if verify_status is not None:
+        new_status = _clean_verify_status(verify_status)
+    else:
+        new_status = current["verify_status"] or "unverified"
+
+    if verified_at is not None:
+        new_verified_at = str(verified_at).strip() or None
+    elif verify_status is not None and new_status != "unverified":
+        # A verdict with no timestamp is not auditable, so stamp it now. An
+        # existing timestamp is never erased by an omitted argument.
+        new_verified_at = utcnow()
+    else:
+        new_verified_at = current["verified_at"]
+
+    conn.execute(
+        "UPDATE contacts SET source = ?, source_url = ?, confidence = ?,"
+        " verify_status = ?, verified_at = ? WHERE id = ?",
+        (new_source, new_url, new_confidence, new_status, new_verified_at, contact_id),
+    )
+    updated = conn.execute("SELECT * FROM contacts WHERE id = ?", (contact_id,)).fetchone()
+    return dict(updated)
 
 
 def healthcheck() -> tuple[bool, str]:
