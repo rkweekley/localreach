@@ -1,4 +1,5 @@
-"""Find a business's own email address on its own website (LR-02).
+"""Find a business's own contact facts on its own website: an email address
+(LR-02), a phone number and the owner's name (LR-03).
 
 Discovery gives us prospects with a name and often a website, but almost none
 with an email, and outreach cannot start without one. Buying a list, or
@@ -36,7 +37,7 @@ import re
 from typing import Callable
 from urllib.parse import unquote
 
-from . import audit
+from . import audit, db
 from .compliance import is_role_address
 
 # A candidate address in page text or an attribute. The local part may not
@@ -256,3 +257,327 @@ def find_email_on_site(website: str, *, _fetch: Callable[[str], audit.Page] | No
                 "detail": page.error or f"home page returned HTTP {page.status}"}
 
     return find_email(page.text or "", page.url or url)
+
+
+# --- phones and the owner's name (LR-03) ----------------------------------
+#
+# LR-02 answered "how do we email them". A call step asks a stricter question:
+# what number does a human dial, and is the name next to it a person who can
+# say yes? That adds two failure modes an address never had - digits that are
+# not a phone number at all (a date, a price, an order id) and a name that
+# belongs to nobody (the company's own name read as a founder, or a surname
+# invented from a domain). Same rule as the address: evidence or nothing.
+
+# `tel:` is the only unambiguous phone markup on the web, and a link is an
+# explicit invitation to call. The value stops at the first character that
+# cannot be part of a dialable number so a trailing quote or `">Call us` never
+# lands in the digits.
+_TEL_RE = re.compile(r"tel:\s*([+]?\d[\d().\-\s]{4,22}\d)", re.I)
+
+# A number printed in page copy. Deliberately permissive - `_e164` is the gate
+# that decides whether these digits are a phone number or a coincidence.
+_PHONE_RE = re.compile(r"[+]?\d[\d().\-\s]{5,20}\d")
+
+# Numbers that are not phone numbers have a reason to be there. Kept to a tight
+# window on purpose: a page that prints a price in the footer still gets its
+# header phone captured.
+_NOT_PHONE_NEAR = (
+    "price", "pricing", "usd", "order", "invoice", "sku", "tracking",
+    "subtotal", "total", "coupon", "discount", "copyright", "©", "&copy",
+)
+_DATE_RE = re.compile(r"\b\d{1,4}[/.-]\d{1,2}[/.-]\d{2,4}\b")
+
+# Code, not copy: a number in a tracking script is not a number a business
+# answers on.
+_NOSCRIPT_RE = re.compile(r"<(script|style|noscript)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+
+
+def _digits(raw: str) -> str:
+    return re.sub(r"\D", "", raw or "")
+
+
+def _e164(raw: str) -> str | None:
+    """`+1NXXNXXXXXX`, or None when the digits cannot be a US number.
+
+    These are the NANP rules that catch the real false positives, not exotic
+    ones: both the area code and the exchange start with 2-9, `N11` codes
+    (411, 911, 211) are services rather than places, and 555-0100..555-0199 is
+    reserved for fiction. Anything that is not ten digits after an optional
+    country `1` is not a US phone number, so prices, zip+4 codes and order ids
+    of another length never reach the ledger.
+    """
+    digits = _digits(raw)
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    if len(digits) != 10:
+        return None
+    area, exchange, line = digits[:3], digits[3:6], digits[6:]
+    if area[0] not in "23456789" or exchange[0] not in "23456789":
+        return None
+    if area[1:] == "11":
+        return None
+    if exchange == "555" and 100 <= int(line) <= 199:
+        return None
+    return f"+1{area}{exchange}{line}"
+
+
+def _reads_as_phone(text: str, start: int, end: int) -> bool:
+    """False when the digits are visibly something other than a phone number."""
+    if start and text[start - 1].isdigit():
+        return False
+    if end < len(text) and text[end].isdigit():
+        return False
+    before = text[max(0, start - 18):start].lower()
+    after = text[end:end + 12].lower()
+    if "$" in before or "%" in after:
+        return False
+    near = f"{before} {after}"
+    return not any(word in near for word in _NOT_PHONE_NEAR)
+
+
+def find_phones(html: str, site_url: str) -> dict:
+    """Every phone number the page actually prints, with the page as evidence.
+
+    `tel:` links win over plain text when both show the same number, because a
+    link is an explicit invitation to call. Duplicates collapse by E.164 value;
+    a page that prints nothing dialable yields `not_found` and no numbers at
+    all, because a blank column is a fact and a guessed number is a liability.
+    """
+    page_url = str(site_url or "").strip()
+    text = _NOSCRIPT_RE.sub(" ", html or "")
+    dates = [(m.start(), m.end()) for m in _DATE_RE.finditer(text)]
+    phones: list[dict] = []
+    seen: set[str] = set()
+
+    def add(raw: str, start: int, end: int, found_in: str) -> None:
+        number = _e164(raw)
+        if number is None or number in seen:
+            return
+        if any(start < d_end and d_start < end for d_start, d_end in dates):
+            return
+        seen.add(number)
+        phones.append({
+            "phone": number,
+            "source_url": page_url,
+            "snippet": _snippet(text, start, end),
+            "found_in": found_in,
+        })
+
+    for match in _TEL_RE.finditer(text):
+        add(match.group(1), match.start(1), match.end(1), "tel_link")
+
+    for match in _PHONE_RE.finditer(text):
+        if _reads_as_phone(text, match.start(), match.end()):
+            add(match.group(0), match.start(), match.end(), "text")
+
+    return {
+        "phones": phones,
+        "reason": "found" if phones else "not_found",
+        "site_url": page_url,
+        "detail": "" if phones else "no phone number found on the page",
+    }
+
+
+# --- the person, not the company ------------------------------------------
+#
+# "Owner" alone proves nothing: "owner of Ridgeline Excavating" names a role, and
+# "Ridgeline Excavating" is a company. A candidate is accepted only when the
+# sentence pairs an explicit owner/founder word with a personal name, and the
+# sentence itself is returned as the evidence a human will read.
+
+_OWNER_ROLE = {
+    "owner": "owner",
+    "proprietor": "owner",
+    "president": "president",
+    "founder": "founder",
+    "co-founder": "founder",
+    "cofounder": "founder",
+}
+_OWNER_RE = re.compile(r"\b(owner|proprietor|president|co-?founder|founder)\b", re.I)
+_FOUNDED_BY_RE = re.compile(r"\b(founded|started|owned|operated|run|managed)\b[^.]{0,20}?\bby\b", re.I)
+
+# Two or three capitalised tokens: "TJ Flowers", "Rick Ross", "Ana M. Ruiz".
+_NAME_CORE = (
+    r"[A-Z][A-Za-z'’.-]{1,19}(?:\s+[A-Z]\.)?(?:\s+[A-Z][A-Za-z'’.-]{1,19}){1,2}"
+)
+_NAME_END_RE = re.compile(_NAME_CORE + r"\s*$")
+_NAME_START_RE = re.compile(_NAME_CORE)
+
+# Words that make a capitalised run a company rather than a person.
+_BUSINESS_WORDS = frozenset({
+    "llc", "inc", "co", "corp", "company", "corporation", "excavating",
+    "excavation", "construction", "contracting", "roofing", "plumbing",
+    "electric", "electrical", "landscaping", "concrete", "builders", "group",
+    "associates", "supply", "store", "shop", "farm", "auto", "realty",
+    "insurance", "agency", "solutions", "systems", "services",
+})
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"\b(?:is|was|serves as|serving as|works as|runs|owns|by|and|of)\b|[,;:()]"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\s+[|•]\s+|\s+[–—]\s+")
+
+
+def _accept_name(candidate: str) -> str | None:
+    words = [w for w in re.split(r"\s+", candidate.strip()) if w]
+    if len(words) < 2:
+        return None
+    if any(w.strip(".,'’-").lower() in _BUSINESS_WORDS for w in words):
+        return None
+    return " ".join(words).strip(",;: ")
+
+
+def _name_before(sentence: str, index: int) -> str | None:
+    """The person named just before the role word, if there is one."""
+    pieces = _CLAUSE_SPLIT_RE.split(sentence[:index])
+    for piece in reversed(pieces):
+        match = _NAME_END_RE.search(piece.strip())
+        if match:
+            name = _accept_name(match.group(0))
+            if name:
+                return name
+    return None
+
+
+def _name_after(sentence: str, index: int) -> str | None:
+    """The person named just after the role word, if there is one."""
+    after = re.sub(r"^[\s:,\-–—]*", "", sentence[index:])
+    after = re.sub(r"^(?:the|our|its|a|an)\s+", "", after, flags=re.I)
+    match = _NAME_START_RE.match(after)
+    if not match:
+        return None
+    return _accept_name(match.group(0))
+
+
+def find_owner_name(html: str) -> dict:
+    """The owner or founder named in the page's own words, with the sentence.
+
+    Only explicit phrasing counts: a role word (`owner`, `founder`, ...) or a
+    byline verb (`founded by`, `owned and operated by`). A domain name never
+    enters this function, so no name can be inferred from one.
+    """
+    text = re.sub(r"\s+", " ", _NOSCRIPT_RE.sub(" ", html or ""))
+
+    for sentence in _SENTENCE_SPLIT_RE.split(text):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        evidence = sentence[:240]
+        for match in _OWNER_RE.finditer(sentence):
+            role = _OWNER_ROLE[match.group(1).lower().replace("cofounder", "co-founder")]
+            name = _name_before(sentence, match.start()) or _name_after(sentence, match.end())
+            if name:
+                return {"name": name, "role": role, "evidence": evidence,
+                        "reason": "found", "detail": ""}
+        for match in _FOUNDED_BY_RE.finditer(sentence):
+            role = "founder" if match.group(1).lower() in {"founded", "started"} else "owner"
+            name = _name_after(sentence, match.end())
+            if name:
+                return {"name": name, "role": role, "evidence": evidence,
+                        "reason": "found", "detail": ""}
+
+    return {"name": None, "role": None, "evidence": "", "reason": "not_found",
+            "detail": "no owner or founder statement on the page"}
+
+
+# --- fetch once, then write through the LR-01 ledger -----------------------
+#
+# The ledger records one source per contact, so the source stored here is the
+# method that produced the phone (`tel_link` / `website_text`) and `source_url`
+# is the page that printed it. When a page yields only a name, the source says
+# so (`owner_statement`) - the ledger never claims a number nobody saw.
+
+_CONFIDENCE = {"tel_link": 90, "website_text": 80, "owner_statement": 70}
+
+
+def check_contact_page(website: str, *, _fetch: Callable[[str], audit.Page] | None = None) -> dict:
+    """Fetch a business's homepage and return both evidenced facts.
+
+    One fetch, two facts. Failure is a fact here too (see
+    `find_email_on_site`): a dead site yields empty results and a `detail`,
+    never an exception, because a single broken site must not stop a pass.
+    """
+    url = _normalize(website)
+    if not url:
+        return {"phones": [], "reason": "not_found", "site_url": "",
+                "detail": "no website on file",
+                "owner": find_owner_name("")}
+
+    fetcher = _fetch or audit.fetch
+
+    try:
+        page = fetcher(url)
+        if (page.error or page.status >= 400) and url.lower().startswith("https://"):
+            try:
+                alt = fetcher("http://" + url[len("https://"):])
+            except Exception:  # noqa: BLE001 - a fallback that fails changes nothing
+                alt = None
+            if alt is not None and alt.error is None and alt.status < 400:
+                page = alt
+    except Exception as exc:  # noqa: BLE001 - timeout/dns/tls all mean "no page"
+        return {"phones": [], "reason": "not_found", "site_url": url,
+                "detail": f"{type(exc).__name__}: {exc}",
+                "owner": find_owner_name("")}
+
+    if page.error or page.status >= 400:
+        return {"phones": [], "reason": "not_found",
+                "site_url": page.url or url,
+                "detail": page.error or f"home page returned HTTP {page.status}",
+                "owner": find_owner_name("")}
+
+    body = page.text or ""
+    found = find_phones(body, page.url or url)
+    found["owner"] = find_owner_name(body)
+    return found
+
+
+def store_contact_phone(conn, contact_id: str, result: dict) -> dict:
+    """Write an extraction result onto a contact through the LR-01 ledger.
+
+    Nothing is written when the page printed no number: `not_found` stores
+    nothing, so a later reader can tell "we looked and there was none" from
+    "somebody typed a number". The ledger call runs first because it validates
+    the contact and the evidence together - a caller bug raises here instead of
+    half-updating a row.
+    """
+    phones = list(result.get("phones") or [])
+    owner = result.get("owner") or {}
+    owner_found = owner.get("reason") == "found" and bool(owner.get("name"))
+
+    if not phones and not owner_found:
+        return {**result, "stored": False}
+
+    primary = phones[0] if phones else None
+    method = "tel_link" if primary and primary.get("found_in") == "tel_link" else "website_text"
+    source = method if primary else "owner_statement"
+
+    ledger = db.record_contact_provenance(
+        conn,
+        contact_id,
+        source=source,
+        source_url=(primary or {}).get("source_url") or result.get("site_url") or None,
+        confidence=_CONFIDENCE[source],
+    )
+
+    if primary:
+        conn.execute(
+            "UPDATE contacts SET phone = ?, phone_source = ?, phone_url = ? WHERE id = ?",
+            (primary["phone"], method, primary.get("source_url"), contact_id),
+        )
+    if owner_found:
+        # A human-entered name is never overwritten by an extractor.
+        conn.execute(
+            "UPDATE contacts SET full_name = COALESCE(NULLIF(full_name, ''), ?),"
+            " title = COALESCE(NULLIF(title, ''), ?) WHERE id = ?",
+            (owner["name"], owner.get("role"), contact_id),
+        )
+
+    conn.commit()
+    row = conn.execute("SELECT * FROM contacts WHERE id = ?", (contact_id,)).fetchone()
+    return {**result, "stored": True, "contact": dict(row) if row else ledger}
+
+
+def enrich_contact_phone(conn, contact_id: str, website: str, *,
+                         _fetch: Callable[[str], audit.Page] | None = None) -> dict:
+    """Fetch, extract and store one contact's phone and owner, or store nothing."""
+    return store_contact_phone(conn, contact_id, check_contact_page(website, _fetch=_fetch))
