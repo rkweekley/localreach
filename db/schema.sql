@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS businesses (
   source_ref    TEXT,                  -- e.g. place_id, osm id
   fetched_at    TEXT,                  -- when we last refreshed provider data
   license_note  TEXT,                  -- caching/attribution constraint for this row
+  -- enrichment memory (LR-05): the backfill must not crawl a site twice for the
+  -- same answer, so "we looked, here is what we saw" lives on the business row.
+  enrich_attempted_at TEXT,            -- last enrichment attempt, success or not
+  enriched_at   TEXT,                  -- last time contact data was actually stored
+  enrich_note   TEXT,                  -- what that attempt found, or why it failed
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL
 );
