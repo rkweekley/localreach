@@ -177,6 +177,13 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     # which leads went through it and which were skipped away from it.
     ("messages", "sending_domain", "TEXT"),
     ("messages", "sending_note", "TEXT"),
+    # --- activation preflight (LR-10) ---------------------------------------
+    # Enabling a domain is the only moment its DNS can be checked cheaply, so
+    # the row keeps the sign-off: when the preflight ran (or the override was
+    # given) and who gave it. Nullable, because rows that were already enabled
+    # predate the check and must not be rewritten behind the operator's back.
+    ("sending_domains", "activated_at", "TEXT"),
+    ("sending_domains", "activated_by", "TEXT"),
     # --- inbox read state (LR-11) -------------------------------------------
     # "Unread" cannot be derived from anything already stored: a reply that has
     # been classified looks identical to one a human has already read. The

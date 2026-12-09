@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from . import scoring
+from . import deliverability, scoring
 from .compliance import suppressed
 from .config import get_settings
 from .db import connect, new_id, rows, utcnow
@@ -364,6 +364,67 @@ def deliverability_report(days: int = 0) -> dict:
         "domains": domains,
         "paused": [d["domain"] for d in domains if d["status"] not in {"enabled", "not-in-pool"}],
     }
+
+
+class SendingDomainIn(BaseModel):
+    """Activation request for one sending domain.
+
+    `actor` is the operator's name or email. It is required to force a failing
+    preflight (an anonymous override is unauditable) and recorded either way.
+    `selector` defaults to the provider's; Mailgun EU domains use `smtp`.
+    """
+
+    domain: str
+    actor: str = ""
+    force: bool = False
+    selector: str = ""
+
+
+@router.post("/sending-domains/preflight")
+def sending_domain_preflight(body: SendingDomainIn) -> dict:
+    """Answer SPF/DKIM/DMARC for a domain without changing anything.
+
+    Read-only on purpose: an operator checks DNS, pastes the failing records to
+    whoever owns the zone, and comes back to activate. A 422 is returned for a
+    string that is not a domain at all.
+    """
+    try:
+        return deliverability.preflight(
+            body.domain, selector=body.selector or None
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/sending-domains")
+def activate_sending_domain(body: SendingDomainIn) -> dict:
+    """Enable (or add) a sending domain, gated on a passing DNS preflight.
+
+    A failing preflight answers 409 with the whole report in `detail`, so the
+    caller can print the record that is missing and the text to publish instead
+    of a bare "failed". The `force` escape hatch needs `actor` and lands in the
+    audit trail as a `domain_activated` event with `forced: true`.
+    """
+    conn = connect()
+    try:
+        try:
+            result = deliverability.activate(
+                conn,
+                body.domain,
+                actor=body.actor,
+                force=body.force,
+                selector=body.selector or None,
+            )
+        except ValueError as exc:
+            conn.rollback()
+            raise HTTPException(422, str(exc)) from exc
+        if not result["activated"]:
+            conn.rollback()
+            raise HTTPException(409, detail=result)
+        conn.commit()
+        return result
+    finally:
+        conn.close()
 
 
 @router.post("/lists")

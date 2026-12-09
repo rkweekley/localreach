@@ -120,6 +120,18 @@ case "$deliv" in
   *'"thresholds"'*'"domains"'*) echo "  ok   deliverability payload" ;;
   *)                            echo "  FAIL deliverability payload: $deliv"; fail=1 ;;
 esac
+# Activation is gated on DNS, so the live gate only proves the route is wired
+# and validates input: a choice of URL is what decides whether a preflight runs,
+# and the boot check must not depend on a zone it does not own. 422 on a
+# non-domain is the answer that proves both.
+act_code=$(curl -s -o /tmp/e2e_act.json -w '%{http_code}' --max-time 8 \
+           -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+           -d '{"domain":"not a domain"}' \
+           "http://127.0.0.1:$PORT/api/sending-domains/preflight")
+case "$act_code" in
+  422) echo "  ok   sending-domain preflight route" ;;
+  *)   echo "  FAIL sending-domain preflight status $act_code: $(head -c 160 /tmp/e2e_act.json)"; fail=1 ;;
+esac
 # 404 is the correct answer for an unknown prospect, and it also proves the
 # literal path is not shadowed by /prospects/{pid}. The route's presence in the
 # schema proves the enrich stage is reachable, not just importable.
@@ -137,6 +149,14 @@ esac
 case "$schema" in
   *'/api/deliverability'*) echo "  ok   deliverability in schema" ;;
   *)                       echo "  FAIL deliverability missing from schema"; fail=1 ;;
+esac
+case "$schema" in
+  *'/api/sending-domains/preflight'*) echo "  ok   sending-domain preflight in schema" ;;
+  *)                                  echo "  FAIL sending-domain preflight missing from schema"; fail=1 ;;
+esac
+case "$schema" in
+  *'/api/sending-domains"'*) echo "  ok   sending-domain activation in schema" ;;
+  *)                         echo "  FAIL sending-domain activation missing from schema"; fail=1 ;;
 esac
 
 html=$(curl -s --max-time 8 "http://127.0.0.1:$PORT/")

@@ -220,6 +220,11 @@ CREATE TABLE IF NOT EXISTS sending_domains (
                                          -- warm-up allowance for the domain's
                                          -- age), counted from outbound messages.
   disabled_reason TEXT,                  -- required reading when status != enabled
+  -- Activation is the only moment DNS can be checked cheaply, so the row keeps
+  -- the sign-off: when the preflight passed (or was overridden) and who did it.
+  -- NULL means the domain was enabled before this check existed (LR-10).
+  activated_at    TEXT,
+  activated_by    TEXT,                  -- operator name/email; NULL if not given
   created_at      TEXT NOT NULL
 );
 
