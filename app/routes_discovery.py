@@ -31,7 +31,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from .db import connect, new_id, utcnow
-from . import db, geo, pipeline, taxonomy
+from . import db, enrich, geo, pipeline, taxonomy
 from .sources import registry as sources_registry
 
 router = APIRouter(prefix="/api/discovery", tags=["discovery"])
@@ -630,6 +630,35 @@ def export_prospects(campaign_id: str = "", min_score: int = Query(0)):
     return Response(content=buf.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition":
                              f'attachment; filename="reach-prospects-{campaign_id[:8] or "all"}.csv"'})
+
+
+@router.get("/prospects/{pid}/find-email")
+def find_prospect_email(pid: str):
+    """Look for the prospect's email on the business's own website.
+
+    Read-only on purpose: this is the evidence-gathering stage. It fetches the
+    page the business published, returns every address it found with the URL
+    and the matched snippet, and writes nothing. Persisting an address (with
+    `email_source='website'`, `source_url`, `verify_status='unverified'`) is a
+    separate decision that belongs to the operator and to `check_send`.
+
+    A prospect with no website, or a site that times out, returns
+    `reason='not_found'` rather than an error: one dead site must not fail the
+    caller, and no address is ever reconstructed from a name and a domain.
+    """
+    conn = db.connect()
+    try:
+        biz = _row(conn.execute(
+            "SELECT b.name, b.website, b.domain FROM campaign_prospects p"
+            " JOIN businesses b ON b.id=p.business_id WHERE p.id=?", (pid,)))
+    finally:
+        conn.close()
+    if not biz:
+        raise HTTPException(404, "prospect not found")
+    website = (biz.get("website") or "").strip() or (biz.get("domain") or "").strip()
+    result = enrich.find_email_on_site(website)
+    result["business"] = biz.get("name") or ""
+    return result
 
 
 @router.get("/prospects/{pid}")
