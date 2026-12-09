@@ -6,7 +6,9 @@ Rules (non-negotiable, they are the difference between an asset and a lawsuit):
      because a suppression can land between enqueue and send.
   3. Never email across a suppressed domain (covers role-address harvesters).
   4. Every message carries a physical postal address and a one-click unsubscribe.
-  5. Enforce a per-mailbox daily cap so we ramp reputation instead of spiking it.
+  5. Enforce a daily cap so we ramp reputation instead of spiking it: the
+     workspace cap the caller passes in, and a per-sending-domain cap that
+     shrinks to the domain's warm-up allowance while it is new.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import hmac
 import os
 from dataclasses import dataclass
 
+from . import sending
 from .config import get_settings
 from .db import connect, rows, utcnow
 
@@ -115,7 +118,32 @@ def sent_today(workspace_id: str, from_email: str) -> int:
         conn.close()
 
 
-def check_send(workspace_id: str, to_email: str, email_status: str, from_email: str, cap: int) -> Verdict:
+def domain_cap_verdict(workspace_id: str, from_email: str) -> Verdict | None:
+    """Per-sending-domain cap, or None when the domain is not rate-limited.
+
+    The caller must pass the address the message will actually leave on (the
+    pool picks the domain before compliance runs), otherwise a capped domain is
+    bypassed by routing the next message through the pool. A domain that is not
+    registered in `sending_domains` keeps the old behaviour — the workspace cap
+    is the only ceiling — so single-domain installs are unaffected.
+    """
+    domain = domain_of(from_email)
+    if not domain:
+        return None
+    rule = sending.limit_for(domain, get_settings().send_ramp)
+    if not rule or rule["effective"] is None:
+        return None
+    used = sending.sent_today(workspace_id, domain)
+    if used < rule["effective"]:
+        return None
+    detail = f"{rule['effective']}/day cap reached for sending domain {rule['domain']}"
+    if rule["ramp_allowance"] is not None and rule["ramp_allowance"] <= rule["effective"]:
+        detail += f" (warm-up day {rule['age_days']} allows {rule['ramp_allowance']})"
+    return Verdict(False, "domain_daily_cap", detail)
+
+
+def check_send(workspace_id: str, to_email: str, email_status: str, from_email: str, cap: int,
+               enforce_domain_cap: bool = True) -> Verdict:
     if not to_email or "@" not in to_email:
         return Verdict(False, "no_email", "contact has no email address")
     if email_status != "verified":
@@ -129,6 +157,12 @@ def check_send(workspace_id: str, to_email: str, email_status: str, from_email: 
         return Verdict(False, "suppressed", f"suppression: {reason}")
     if sent_today(workspace_id, from_email) >= cap:
         return Verdict(False, "daily_cap", f"{cap}/day cap reached for {from_email}")
+    # Enrolling a contact sends nothing, so the enrollment check opts out: only
+    # a real send may be refused by the domain's warm-up ceiling.
+    if enforce_domain_cap:
+        verdict = domain_cap_verdict(workspace_id, from_email)
+        if verdict is not None:
+            return verdict
     return Verdict(True)
 
 

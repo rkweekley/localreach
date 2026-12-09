@@ -121,7 +121,7 @@ def enroll(sequence_id: str, body: EnrollIn) -> dict:
                 continue
             verdict = compliance.check_send(
                 seq["workspace_id"], contact["email"], contact["email_status"],
-                get_settings().mailgun_sender, 10**6,
+                get_settings().mailgun_sender, 10**6, enforce_domain_cap=False,
             )
             if not verdict and body.skip_blocked:
                 skipped.append({"business_id": bid, "reason": verdict.reason})
