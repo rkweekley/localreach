@@ -22,7 +22,7 @@ import urllib.parse
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from . import ai, compliance, mailer
+from . import ai, compliance, deliverability, mailer
 from .db import connect, new_id, rows, utcnow
 from .security import client_ip, verify_mailgun
 
@@ -196,6 +196,7 @@ async def events(request: Request) -> dict:
     items = p.get("_list") or [p]
     conn = connect()
     handled = 0
+    paused: list[str] = []
     try:
         for it in items:
             if not isinstance(it, dict):
@@ -204,10 +205,15 @@ async def events(request: Request) -> dict:
             mid = (it.get("message") or {}).get("headers", {}).get("message-id") if isinstance(it.get("message"), dict) else None
             recipient = (it.get("recipient") or "").lower()
             severity = it.get("severity")
-            conn.execute(
-                "INSERT INTO events (id,message_id,type,payload,created_at) VALUES (?,?,?,?,?)",
-                (new_id(), mid, etype or "unknown", json.dumps(it)[:4000], utcnow()),
-            )
+            # Count first, and only if the event is new. The same insert that
+            # stores the event is the idempotency gate, so a Mailgun retry cannot
+            # double-count a bounce and pause a healthy domain; and the counts are
+            # the only thing that decides whether this domain keeps sending.
+            seen = deliverability.record(conn, it)
+            if seen["duplicate"]:
+                continue
+            if seen["paused"]:
+                paused.append(seen["paused"])
             if recipient:
                 wid = _workspace_for(conn, recipient)
                 if etype == "failed" and severity == "permanent":
@@ -238,7 +244,7 @@ async def events(request: Request) -> dict:
         conn.commit()
     finally:
         conn.close()
-    return {"handled": handled}
+    return {"handled": handled, "paused": paused}
 
 
 _PAGE = """<!doctype html>

@@ -75,6 +75,9 @@ check /api/overview                 200,409,422   "overview"
 check /api/messages                 200,409,422   "messages"
 check /api/inbox                    200,409,422   "inbox"
 check /api/tasks                    200,409,422   "tasks"
+# The deliverability rollup answers with the per-domain rates and the reason a
+# domain was paused; 200 with no sending pool yet is still a real answer.
+check /api/deliverability            200           "deliverability report"
 
 body=$(curl -s --max-time 8 -H "Authorization: Bearer $TOKEN" \
        "http://127.0.0.1:$PORT/api/discovery/scope-options")
@@ -111,6 +114,12 @@ case "$cov_code" in
   409) echo "  ok   coverage before onboarding (409)" ;;
   *)   echo "  FAIL coverage status $cov_code: ${cov:0:200}"; fail=1 ;;
 esac
+deliv=$(curl -s --max-time 8 -H "Authorization: Bearer $TOKEN" \
+        "http://127.0.0.1:$PORT/api/deliverability")
+case "$deliv" in
+  *'"thresholds"'*'"domains"'*) echo "  ok   deliverability payload" ;;
+  *)                            echo "  FAIL deliverability payload: $deliv"; fail=1 ;;
+esac
 # 404 is the correct answer for an unknown prospect, and it also proves the
 # literal path is not shadowed by /prospects/{pid}. The route's presence in the
 # schema proves the enrich stage is reachable, not just importable.
@@ -124,6 +133,10 @@ esac
 case "$schema" in
   *'/api/discovery/enrichment/coverage'*) echo "  ok   coverage in schema" ;;
   *)                                      echo "  FAIL coverage missing from schema"; fail=1 ;;
+esac
+case "$schema" in
+  *'/api/deliverability'*) echo "  ok   deliverability in schema" ;;
+  *)                       echo "  FAIL deliverability missing from schema"; fail=1 ;;
 esac
 
 html=$(curl -s --max-time 8 "http://127.0.0.1:$PORT/")
