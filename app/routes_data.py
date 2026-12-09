@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -9,6 +10,7 @@ from pydantic import BaseModel
 
 from . import scoring
 from .compliance import suppressed
+from .config import get_settings
 from .db import connect, new_id, rows, utcnow
 
 router = APIRouter(prefix="/api", tags=["data"])
@@ -304,6 +306,64 @@ def list_lists(workspace_id: str) -> list[dict]:
         return [dict(r) for r in rows]
     finally:
         conn.close()
+
+
+@router.get("/deliverability")
+def deliverability_report(days: int = 0) -> dict:
+    """Per-domain deliverability: what the provider reported, and what is paused.
+
+    The numbers from `deliverability_daily` plus each pool domain's status and the
+    reason it was taken out. A domain that was auto-paused carries the sentence
+    that paused it, so "why did sending stop?" is answered by the same read that
+    shows the rates instead of by grepping a log that may have rotated.
+    """
+    from . import deliverability  # local: keeps this module importable without the schema
+
+    settings = get_settings()
+    window = max(int(days or settings.deliverability_window_days), 1)
+    conn = connect()
+    try:
+        pool = {str(r["domain"]).strip().lower(): dict(r) for r in conn.execute(
+            "SELECT id, domain, provider, status, weight, daily_cap, disabled_reason,"
+            " created_at FROM sending_domains ORDER BY domain"
+        )}
+        counted = [str(r[0]).strip().lower() for r in conn.execute(
+            "SELECT DISTINCT lower(domain) FROM deliverability_daily WHERE date >= ?"
+            " ORDER BY 1",
+            ((datetime.now(timezone.utc) - timedelta(days=window - 1)).strftime("%Y-%m-%d"),),
+        )]
+        domains = []
+        for domain in sorted(set(pool) | set(counted)):
+            totals = deliverability.window_totals(conn, domain, days=window)
+            row = pool.get(domain) or {}
+            pending = deliverability.evaluate(conn, domain, days=window)
+            delivered = totals["delivered"] or totals["sent"] or (totals["delivered"] + totals["bounced"])
+            domains.append({
+                "domain": domain,
+                "status": (row.get("status") or "not-in-pool").strip().lower(),
+                "provider": row.get("provider") or "",
+                "daily_cap": row.get("daily_cap"),
+                "weight": row.get("weight"),
+                "disabled_reason": (row.get("disabled_reason") or "").strip(),
+                "counts": {k: totals[k] for k in ("sent", "delivered", "bounced", "complained")},
+                "hard_bounce_rate": (totals["bounced"] / totals["sent"]) if totals["sent"] else 0.0,
+                "complaint_rate": (totals["complained"] / delivered) if delivered else 0.0,
+                "over_threshold": pending["kind"] if pending else "",
+            })
+    finally:
+        conn.close()
+    return {
+        "window_days": window,
+        "window_start": (datetime.now(timezone.utc) - timedelta(days=window - 1)).strftime("%Y-%m-%d"),
+        "thresholds": {
+            "bounce_pause_rate": settings.bounce_pause_rate,
+            "bounce_pause_min_volume": settings.bounce_pause_min_volume,
+            "complaint_pause_rate": settings.complaint_pause_rate,
+            "complaint_pause_min_volume": settings.complaint_pause_min_volume,
+        },
+        "domains": domains,
+        "paused": [d["domain"] for d in domains if d["status"] not in {"enabled", "not-in-pool"}],
+    }
 
 
 @router.post("/lists")

@@ -76,6 +76,31 @@ def _ramp(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
     return table
 
 
+# Deliverability guard defaults (LR-09). A sending domain is paused when, over
+# the trailing window, its hard-bounce rate or complaint rate reaches the number
+# here *and* there is enough volume for the ratio to mean something. The volume
+# floors exist because 1 bounce out of 4 sends is 25% and proves nothing; the
+# rates are deliberately far above the "healthy sender" line (a hard-bounce rate
+# under 2% and complaints under 0.1% is what the receivers want to see) so a bad
+# week of list quality does not pause a domain that is fine on the whole. Tune
+# them with DELIVERABILITY_* env vars; junk falls back to these, never to a value
+# that would pause on the first bounce.
+DEFAULT_DELIVERABILITY_WINDOW_DAYS = 7
+DEFAULT_BOUNCE_PAUSE_RATE = 0.05
+DEFAULT_BOUNCE_PAUSE_MIN_VOLUME = 50
+DEFAULT_COMPLAINT_PAUSE_RATE = 0.003
+DEFAULT_COMPLAINT_PAUSE_MIN_VOLUME = 100
+
+
+def _ratio(name: str, default: float) -> float:
+    """A rate in (0, 1] from env; zero, negative or junk means the default."""
+    try:
+        value = float(_s(name) or default)
+    except ValueError:
+        return default
+    return value if 0 < value <= 1 else default
+
+
 @dataclass(frozen=True)
 class Settings:
     env: str = "development"
@@ -100,6 +125,14 @@ class Settings:
     # Per-domain warm-up curve, day 1..30 of a sending domain's life. Enforced
     # by app/sending.py; see DEFAULT_SEND_RAMP for the default curve.
     send_ramp: tuple[int, ...] = DEFAULT_SEND_RAMP
+    # Deliverability guard (LR-09). Enforced by app/deliverability.py: the
+    # trailing window, the two rates, and the volume floors below which a rate
+    # is not evidence. Relative to `deliverability_window_days`.
+    deliverability_window_days: int = DEFAULT_DELIVERABILITY_WINDOW_DAYS
+    bounce_pause_rate: float = DEFAULT_BOUNCE_PAUSE_RATE
+    bounce_pause_min_volume: int = DEFAULT_BOUNCE_PAUSE_MIN_VOLUME
+    complaint_pause_rate: float = DEFAULT_COMPLAINT_PAUSE_RATE
+    complaint_pause_min_volume: int = DEFAULT_COMPLAINT_PAUSE_MIN_VOLUME
     # storage
     db_path: str = "localreach.db"
     outbox_dir: str = "./outbox"
@@ -159,6 +192,11 @@ def load() -> Settings:
         allow_role_addresses=_b("ALLOW_ROLE_ADDRESSES"),
         send_tz=_s("SEND_TZ", "America/New_York"),
         send_ramp=_ramp("SEND_RAMP", DEFAULT_SEND_RAMP),
+        deliverability_window_days=max(_i("DELIVERABILITY_WINDOW_DAYS", DEFAULT_DELIVERABILITY_WINDOW_DAYS), 1),
+        bounce_pause_rate=_ratio("BOUNCE_PAUSE_RATE", DEFAULT_BOUNCE_PAUSE_RATE),
+        bounce_pause_min_volume=max(_i("BOUNCE_PAUSE_MIN_VOLUME", DEFAULT_BOUNCE_PAUSE_MIN_VOLUME), 1),
+        complaint_pause_rate=_ratio("COMPLAINT_PAUSE_RATE", DEFAULT_COMPLAINT_PAUSE_RATE),
+        complaint_pause_min_volume=max(_i("COMPLAINT_PAUSE_MIN_VOLUME", DEFAULT_COMPLAINT_PAUSE_MIN_VOLUME), 1),
         db_path=_s("LOCALREACH_DB", str(Path(__file__).resolve().parent.parent / "localreach.db")),
         outbox_dir=_s("OUTBOX_DIR", "./outbox"),
         ai_base_url=_s("AI_BASE_URL"),

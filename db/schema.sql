@@ -228,6 +228,12 @@ CREATE TABLE IF NOT EXISTS events (
   message_id    TEXT,
   type          TEXT NOT NULL,         -- delivered | failed | complained | opened | clicked | unsubscribed
   payload       TEXT,
+  -- Stable identity of the provider event (Mailgun's own event id, or a digest
+  -- of the fields Mailgun repeats on retry). The webhook inserts with
+  -- OR IGNORE against a UNIQUE index on this column, so a redelivered event is
+  -- stored once and never counted twice into deliverability_daily. NULL for
+  -- events this app raises itself (e.g. domain_disabled).
+  event_key     TEXT,
   created_at    TEXT NOT NULL
 );
 
@@ -604,3 +610,25 @@ CREATE TABLE IF NOT EXISTS usage_events (
   created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ws ON usage_events (workspace_id, kind, created_at);
+
+-- ============ deliverability ============
+-- One row per (UTC day, sending domain): the raw counts a reputation is made of.
+-- Written by the Mailgun delivery-event webhook through app/deliverability.py and
+-- read back to decide whether a domain is still fit to send from.
+--
+-- Why a rollup table and not a query over `events`: the guard runs on every
+-- bounce, must not scan the whole event log to do it, and must produce the same
+-- answer for the worker and for an operator's ad-hoc query. Counting in SQL is
+-- also what makes the numbers survive a restart, which a dict in memory does not.
+CREATE TABLE IF NOT EXISTS deliverability_daily (
+  date        TEXT NOT NULL,               -- YYYY-MM-DD, UTC day of the event
+  domain      TEXT NOT NULL,               -- sending domain, lowercase
+  sent        INTEGER NOT NULL DEFAULT 0,  -- provider accepted it
+  delivered   INTEGER NOT NULL DEFAULT 0,
+  bounced     INTEGER NOT NULL DEFAULT 0,  -- hard (permanent) failures only
+  complained  INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  UNIQUE (date, domain)
+);
+CREATE INDEX IF NOT EXISTS idx_deliv_domain ON deliverability_daily (domain, date);

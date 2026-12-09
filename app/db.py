@@ -193,6 +193,13 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("businesses", "enrich_attempted_at", "TEXT"),
     ("businesses", "enriched_at", "TEXT"),
     ("businesses", "enrich_note", "TEXT"),
+    # --- deliverability guard (LR-09) ---------------------------------------
+    # The identity of a provider event. Mailgun retries delivery events, and a
+    # bounce counted twice is a bounce rate that is not real - it can pause a
+    # healthy domain on nothing but a redelivery. The webhook inserts with
+    # OR IGNORE against a UNIQUE index on this column (created in init_db, after
+    # this migration), so a replay lands on the row that already exists.
+    ("events", "event_key", "TEXT"),
 ]
 
 
@@ -219,6 +226,12 @@ def init_db() -> None:
         # exists once the migration above has added it, and schema.sql runs first.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_msg_domain ON messages(sending_domain, created_at)"
+        )
+        # Partial and after the migration above, for the same reason: legacy rows
+        # have no key yet, and NULLs must not collide with each other.
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_key"
+            " ON events(event_key) WHERE event_key IS NOT NULL"
         )
         # Ownership lookups: the Leads view groups by client and the unassigned
         # bucket anti-joins on both columns, so both need an index.
