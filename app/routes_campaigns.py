@@ -29,6 +29,8 @@ class StepIn(BaseModel):
     subject_template: str | None = None
     body_template: str | None = None
     variant_of: str | None = None
+    # Relative share of the A/B split for this step. NULL = 1, i.e. even split.
+    variant_weight: int | None = None
 
 
 class SequenceIn(BaseModel):
@@ -52,10 +54,11 @@ def create_sequence(body: SequenceIn) -> dict:
         for s in body.steps:
             conn.execute(
                 """INSERT INTO sequence_steps (id,sequence_id,step_order,channel,delay_days,
-                   subject_template,body_template,variant_of,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                   subject_template,body_template,variant_of,variant_weight,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (new_id(), sid, s.step_order, s.channel, s.delay_days,
-                 s.subject_template, s.body_template, s.variant_of, utcnow()),
+                 s.subject_template, s.body_template, s.variant_of,
+                 s.variant_weight, utcnow()),
             )
         conn.commit()
         return {"id": sid, "name": body.name, "steps": len(body.steps), "status": "draft"}
@@ -233,16 +236,17 @@ def tick(workspace_id: str, limit: int = 25) -> dict:
             conn.commit()
             if not claimed:
                 continue
-            step = conn.execute(
-                """SELECT * FROM sequence_steps WHERE sequence_id = ? AND step_order = ?
-                   AND variant_of IS NULL LIMIT 1""",
-                (en["sequence_id"], en["current_step"] + 1),
-            ).fetchone()
+            step = schedule.choose_step(
+                conn, en["id"], en["sequence_id"], en["current_step"] + 1
+            )
             if not step:
                 conn.execute("UPDATE enrollments SET status='finished' WHERE id=?", (en["id"],))
                 results.append({"enrollment": en["id"], "status": "finished"})
                 conn.commit()
                 continue
+            # Stamp the A/B arm (or NULL when this family has no variants) so
+            # per-variant reply rates are reconstructable from the message log.
+            variant_step_id = schedule.variant_for_send(conn, en["id"], step)
             if step["channel"] != "email":
                 # Non-email steps are worked by a human, so they have to become a task row
                 # or nobody ever sees them: the dashboard's "Open tasks" tile reads this
@@ -404,10 +408,11 @@ def tick(workspace_id: str, limit: int = 25) -> dict:
             conn.execute(
                 """INSERT INTO messages (id,workspace_id,enrollment_id,contact_id,business_id,direction,
                    step_order,from_email,to_email,subject,body,provider_id,provider_status,snippet_text,
-                   sending_domain,sending_note,thread_key,sent_at,created_at)
-                   VALUES (?,?,?,?,?,'outbound',?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   variant_step_id,sending_domain,sending_note,thread_key,sent_at,created_at)
+                   VALUES (?,?,?,?,?,'outbound',?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (mid, workspace_id, en["id"], contact["id"], biz["id"], step["step_order"], from_email,
                  contact["email"], subject, body, sent["provider_id"], sent["status"], snippet_text,
+                 variant_step_id,
                  sent.get("domain") or route["domain"], route["note"],
                  f"c:{contact['id']}", utcnow(), utcnow()),
             )
