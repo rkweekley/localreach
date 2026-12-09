@@ -25,7 +25,14 @@ def db_path() -> str:
 
 
 def utcnow() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    """Timestamp with sub-second precision.
+
+    Truncating to whole seconds loses up to a second of truth, which makes any
+    age derived from these values overstate by up to one second: a row written
+    10ms ago can look a second old the moment the clock rolls over. Progress and
+    claim ages feed the stalled-queue reclaim logic, so the error must not exist.
+    """
+    return datetime.now(timezone.utc).isoformat()
 
 
 def new_id() -> str:
