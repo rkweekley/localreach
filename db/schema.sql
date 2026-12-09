@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS sequence_steps (
   subject_template TEXT,
   body_template TEXT,                  -- supports {{variables}} and {{ai_snippet}}
   variant_of    TEXT,                  -- A/B: step id this is a variant of
+  variant_weight INTEGER,              -- A/B share; NULL means 1 (even split)
   created_at    TEXT NOT NULL,
   UNIQUE (sequence_id, step_order, variant_of)
 );
@@ -140,6 +141,19 @@ CREATE TABLE IF NOT EXISTS enrollments (
   stopped_reason TEXT,
   created_at    TEXT NOT NULL,
   UNIQUE (sequence_id, business_id)
+);
+
+-- One row per enrollment that is in an A/B test, written the first time the
+-- enrollment reaches a step that has variants. Persisting the draw is the
+-- difference between a real test and a coin flip per send: a retry, a second
+-- worker, or a restart must never move a lead from copy A to copy B halfway
+-- through the sequence.
+CREATE TABLE IF NOT EXISTS enrollment_variants (
+  enrollment_id   TEXT NOT NULL REFERENCES enrollments(id) ON DELETE CASCADE,
+  base_step_id    TEXT NOT NULL REFERENCES sequence_steps(id) ON DELETE CASCADE,
+  variant_step_id TEXT NOT NULL REFERENCES sequence_steps(id) ON DELETE CASCADE,
+  assigned_at     TEXT NOT NULL,
+  PRIMARY KEY (enrollment_id, base_step_id)
 );
 
 -- ============ messages ============
@@ -162,6 +176,10 @@ CREATE TABLE IF NOT EXISTS messages (
   thread_key    TEXT,                  -- normalized subject/refs for threading
   intent        TEXT,                  -- interested | not_interested | wrong_person | ooo | unsubscribe | question | unknown
   snippet_text  TEXT,                  -- the AI snippet actually used
+  -- Which A/B arm carried this send: the chosen step's id when the step has
+  -- variants (the control arm records its own base id), NULL when it has none.
+  -- Without it, reply rates per variant are not reconstructable after the fact.
+  variant_step_id TEXT,
   -- Which Mailgun domain carried this message, and what the pool had to say
   -- about it (skipped domains and why). Without this, "which domain burned and
   -- on which leads" is unanswerable after the fact.

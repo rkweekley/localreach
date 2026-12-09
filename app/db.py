@@ -79,6 +79,10 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     # exact findings, so "we found a problem with their site" is checkable, not vibes.
     ("research_leads", "audit_score", "INTEGER"),
     ("research_leads", "audit_detail", "TEXT"),
+    # A/B: how much of the split a step gets (NULL = 1, an even share), and
+    # which variant a send used, kept on the message for post-hoc analysis.
+    ("sequence_steps", "variant_weight", "INTEGER"),
+    ("messages", "variant_step_id", "TEXT"),
     # The agent writes a first-touch email for each specific lead, grounded in the
     # signal it found. Kept on the lead row so a human can read it before anything
     # is sent, and so the override survives re-enrollment.
