@@ -1277,6 +1277,7 @@ async function viewResearch(v) {
       '</div>' +
       '<p class="muted" style="font-size:12.5px;margin:10px 0 0">One page per request, ten second timeout, no crawling. Private and LAN addresses are refused. Research never sends anything. The agent path queues the domain and picks it up within a minute.</p>' +
     '</div></div>' +
+    '<div id="rsCoverage"></div>' +
     '<div id="rsRuns"></div>' +
     '<div id="rsOut"></div>';
 
@@ -1293,6 +1294,88 @@ async function viewResearch(v) {
   // Re-read the queue on every visit. The run outlives this tab, so the tab
   // must read the queue back rather than remember what it once started.
   rsRunsLoad();
+  rsCoverageLoad();
+}
+
+/* --- contact coverage ------------------------------------------------------
+   "N of M researched" says work happened, not that anybody became reachable.
+   This block answers the operator's actual question - how many prospects can
+   we contact, and if not, why not - and it reads the numbers from the server
+   so the arithmetic cannot drift between the browser and the ledger. */
+let rsCovCampaign = "";
+
+async function rsCoverageLoad() {
+  const host = $('#rsCoverage');
+  if (!host) return;
+  let d;
+  try {
+    d = await api('/api/discovery/enrichment/coverage' + (rsCovCampaign ? '?campaign_id=' + encodeURIComponent(rsCovCampaign) : ''));
+  } catch (err) {
+    host.innerHTML = '<div class="panel"><div class="panel-b"><div class="row"><strong>Contact coverage</strong>' +
+      '<span class="pill bad">unavailable</span></div>' +
+      '<p class="muted" style="margin:8px 0 0">' + esc(err.message) + '</p></div></div>';
+    return;
+  }
+  const t = d.totals || {};
+  if (!t.prospects) {
+    host.innerHTML = '<div class="panel"><div class="panel-b"><div class="row"><strong>Contact coverage</strong>' +
+      '<span class="pill info">no prospects yet</span></div>' +
+      '<p class="muted" style="margin:8px 0 0">Run a discovery campaign and this block reports how many of its prospects are actually reachable.</p>' +
+      '</div></div>';
+    return;
+  }
+
+  const b = t.buckets || {};
+  const p = t.pct || {};
+  const tiles = [
+    ['Both email and phone', b.both, p.both],
+    ['Email only', b.email_only, p.email_only],
+    ['Phone only', b.phone_only, p.phone_only],
+    ['Neither', b.neither, p.neither],
+  ].map(([label, n, pc]) =>
+    '<div><div class="muted" style="font-size:11.5px;text-transform:uppercase;letter-spacing:.04em">' + esc(label) + '</div>' +
+    '<div style="font-size:20px;font-weight:650;margin-top:2px">' + nfmt(n) +
+    ' <span class="muted" style="font-size:12px;font-weight:400">' + (pc ?? 0) + '%</span></div></div>'
+  ).join('');
+
+  const provRows = (d.providers || []).map((pr) => {
+    const off = pr.status === 'unavailable';
+    return '<div class="row" style="gap:8px;padding:6px 0;border-top:1px solid rgba(255,255,255,.06)">' +
+      '<span class="pill ' + (off ? 'warn' : 'ok') + '">' + esc(pr.name) + '</span>' +
+      '<span style="font-size:13px">' + esc(pr.label || pr.name) + '</span>' +
+      (off
+        ? '<span class="muted" style="font-size:12.5px;flex:1">not run - ' + esc(pr.unavailable_reason || 'unavailable') + '</span>'
+        : '<span class="muted" style="font-size:12.5px;flex:1">credited with ' + nfmt(pr.found) + (pr.found === 1 ? ' prospect' : ' prospects') + '</span>') +
+      '</div>';
+  }).join('');
+
+  host.innerHTML = '<div class="panel" style="margin-bottom:12px"><div class="panel-b">' +
+    '<div class="row" style="gap:8px">' +
+      '<strong>Contact coverage</strong>' +
+      '<span class="pill ' + (d.contactable_pct >= 50 ? 'ok' : d.contactable_pct > 0 ? 'warn' : 'bad') + '">' +
+        nfmt(d.contactable) + ' of ' + nfmt(t.prospects) + ' contactable · ' + d.contactable_pct + '%</span>' +
+      '<span style="flex:1"></span>' +
+      '<select id="rsCovCamp" class="btn ghost" style="max-width:220px"></select>' +
+    '</div>' +
+    '<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-top:12px">' + tiles + '</div>' +
+    (t.neither
+      ? '<p class="muted" style="font-size:12.5px;margin:10px 0 0">' + nfmt(t.neither) + ' with no contactable detail - ' +
+        [t.neither_unattempted ? nfmt(t.neither_unattempted) + ' never enriched yet' : '',
+         t.neither_attempted ? nfmt(t.neither_attempted) + ' looked at, nothing found' : '']
+          .filter(Boolean).join(', ') +
+        (t.neither_unattempted ? '. Run enrichment to see whether they can be recovered.' : '.') + '</p>'
+      : '') +
+    '<div style="margin-top:12px"><div class="muted" style="font-size:11.5px;text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px">Providers</div>' +
+      (provRows || '<div class="empty">No enrichment provider is wired.</div>') + '</div>' +
+    '</div></div>';
+
+  const sel = $('#rsCovCamp');
+  if (sel) {
+    sel.innerHTML = '<option value="">All campaigns</option>' + (d.by_campaign || []).map((c) =>
+      '<option value="' + esc(c.campaign_id) + '"' + (c.campaign_id === rsCovCampaign ? ' selected' : '') + '>' +
+        esc(c.name) + ' · ' + nfmt(c.prospects) + '</option>').join('');
+    sel.onchange = () => { rsCovCampaign = sel.value; rsCoverageLoad(); };
+  }
 }
 
 async function rsStatus() {
