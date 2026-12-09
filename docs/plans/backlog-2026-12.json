@@ -1,0 +1,202 @@
+{
+  "repo": "rkweekley/localreach",
+  "generated": "2026-12-09",
+  "source": "localreach-gap-analysis-2026-12.md + verified code/route/schema greps",
+  "gates": {
+    "unit": "./scripts/test.sh",
+    "e2e": "./scripts/e2e_local.sh",
+    "note": "Both must pass before a branch may be merged. Neither touches production."
+  },
+  "issues": [
+    {
+      "id": "LR-01",
+      "wave": 1,
+      "area": "enrichment",
+      "priority": "p0",
+      "ready": true,
+      "depends_on": [],
+      "title": "Contact provenance and an enrichment ledger",
+      "body": "## Goal\nEvery contact the system produces must record *how* it was produced, so nobody has to guess whether an email was found, guessed, or imported.\n\n## Context (verified)\n- `db/schema.sql` has `contacts` but no provenance columns.\n- `app/db.py` is a thin sqlite3 layer with a `SCHEMA` path; migrations are additive DDL applied at boot.\n- Product rule from the operations runbook: signals are evidence-or-nothing. Contact data must meet the same bar.\n\n## Files\n- `db/schema.sql`\n- `app/db.py`\n- `tests/test_contact_provenance.py` (new)\n\n## Acceptance\n- [ ] `contacts` gains `source` (text), `source_url` (text), `confidence` (int 0-100), `verified_at` (text), `verify_status` (text, default `unverified`).\n- [ ] Migration is additive and idempotent: running it twice on an existing DB is a no-op, and an existing DB with contact rows upgrades without data loss.\n- [ ] A helper `record_contact_provenance(...)` exists and is covered by tests.\n- [ ] A contact with no evidence stores `source='unknown'`, never an invented value.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nAny crawling, any provider calls, any UI. This is the ledger only.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-02",
+      "wave": 1,
+      "area": "enrichment",
+      "priority": "p0",
+      "ready": true,
+      "depends_on": ["LR-01"],
+      "title": "Find a business email from its own website",
+      "body": "## Goal\nThe funnel cannot fill itself: prospects exist but most have no email, so nothing can be sent. Extract a real, evidenced email from the business's own site.\n\n## Context (verified)\n- `app/audit.py` already fetches and parses a business site (`audit_page`, `audit_site`) - reuse its HTTP/HTML handling rather than adding a second fetch path.\n- `businesses` rows carry `website` when discovery found one.\n- Sending is gated by `app/compliance.py::check_send`, so a bad address is caught later - but we still must not manufacture addresses.\n\n## Files\n- `app/enrich.py` (new)\n- `app/routes_discovery.py` (expose the stage)\n- `tests/test_enrich_email.py` (new)\n\n## Acceptance\n- [ ] `find_email(html, site_url)` extracts candidates from `mailto:` links and page text, ignoring image filenames, CDN hosts and `noreply@`/`example.com` dead ends.\n- [ ] Role addresses (`info@`, `contact@`, `office@`) are kept but flagged `role_address`, matching the existing `check_send` vocabulary.\n- [ ] Every returned email carries the `source_url` of the page it was found on, plus the match snippet, as evidence.\n- [ ] Nothing is pattern-guessed. If no address is found the result is empty with reason `not_found` - never a constructed `firstname@domain`.\n- [ ] Fetch respects a timeout and a byte cap; a site that times out yields `not_found`, not an exception.\n- [ ] Tests cover: mailto present, plain-text present, obfuscated `[at]`, only an image filename, and a timeout.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nThird-party enrichment APIs, phone numbers, contact forms, any sending.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-03",
+      "wave": 1,
+      "area": "enrichment",
+      "priority": "p1",
+      "ready": true,
+      "depends_on": ["LR-01"],
+      "title": "Extract phone numbers and owner names with evidence",
+      "body": "## Goal\nManual call steps (`tasks`) are only useful if the phone number is there and correct.\n\n## Context (verified)\n- Call steps already exist as manual tasks: `GET /api/tasks`, `PATCH /api/tasks/{task_id}`; `app/schedule.py` handles timing.\n- No phone extraction exists anywhere in the tree.\n\n## Files\n- `app/enrich.py`\n- `tests/test_enrich_phone.py` (new)\n\n## Acceptance\n- [ ] `find_phones(html, site_url)` returns E.164-normalised numbers from `tel:` links and text, tagged with the source URL.\n- [ ] Only US/NANP-plausible numbers are returned; obvious false positives (dates, prices, order IDs, 555-01xx) are rejected.\n- [ ] `find_owner_name(html)` returns a candidate only from explicit owner/founder phrasing, with the sentence as evidence. No guessing from the domain name.\n- [ ] Results are written through the LR-01 ledger with `source` set to the extraction method.\n- [ ] A page with no phone stores nothing and reports `not_found`.\n- [ ] Tests cover: `tel:` link, formatted number in text, a price that looks like a number, and an owner sentence.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nAny paid people-data provider; any validation call that dials a number.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-04",
+      "wave": 1,
+      "area": "enrichment",
+      "priority": "p1",
+      "ready": true,
+      "depends_on": ["LR-01"],
+      "title": "Enrichment provider registry with opt-in and honest unavailability",
+      "body": "## Goal\nMake enrichment pluggable without ever lying about coverage. This is the invariant that separates LocalReach from tools that silently report zero.\n\n## Context (verified)\n- `app/sources/registry.py` + `app/sources/base.py` already implement exactly this pattern for *discovery* providers: opt-in config, `unavailable` distinct from empty results.\n- Copy that contract; do not invent a second one.\n\n## Files\n- `app/sources/base.py` (extend or mirror)\n- `app/sources/enrich_registry.py` (new)\n- `app/config.py`\n- `tests/test_enrich_registry.py` (new)\n\n## Acceptance\n- [ ] A provider is enabled only by explicit config; the default install has zero paid enrichment providers enabled.\n- [ ] A disabled provider is reported `unavailable` with reason `not_enabled`, never as a source that returned zero results.\n- [ ] A provider that errors is reported `unavailable` with the error, and the pipeline continues with remaining providers.\n- [ ] The built-in website extractor (LR-02/LR-03) registers as the keyless default and is enabled out of the box.\n- [ ] The coverage endpoint reports per-provider status verbatim.\n- [ ] Tests cover disabled, erroring and enabled providers, asserting the distinction survives into the API payload.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nWiring any real paid vendor. Licensing review is a human decision - record candidates, do not integrate.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-05",
+      "wave": 1,
+      "area": "enrichment",
+      "priority": "p2",
+      "ready": true,
+      "depends_on": ["LR-02", "LR-03"],
+      "title": "Backfill enrichment for prospects already discovered",
+      "body": "## Goal\nThere are already-discovered prospects with no contact data. Make them sendable without re-running discovery.\n\n## Context (verified)\n- `scripts/backfill_client_leads.py` is the existing precedent for a bounded, resumable backfill script.\n- `campaign_prospects` is idempotent via `UNIQUE (campaign_id, business_id)` - the backfill must be re-runnable.\n\n## Files\n- `scripts/backfill_enrichment.py` (new)\n- `tests/test_backfill_enrichment.py` (new)\n\n## Acceptance\n- [ ] `--limit`, `--dry-run` and `--campaign` flags; default is a small batch, never everything.\n- [ ] Re-running does not duplicate contacts and does not re-crawl a business enriched successfully in the last 30 days.\n- [ ] Prints a per-run summary: attempted, found, not_found, unavailable, skipped.\n- [ ] Failures are logged per business and do not abort the run.\n- [ ] Tests use a fake fetch; no network in the suite.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nAny schedule/cron wiring, any sending.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-06",
+      "wave": 1,
+      "area": "enrichment",
+      "priority": "p2",
+      "ready": true,
+      "depends_on": ["LR-02"],
+      "title": "Report enrichment coverage instead of hiding it",
+      "body": "## Goal\nAn operator must see at a glance how many prospects are actually contactable - per campaign and per provider.\n\n## Context (verified)\n- `GET /api/discovery/stats` exists and reports discovery-side numbers.\n- The UI has no coverage surface; the `research` view is the natural home.\n\n## Files\n- `app/routes_discovery.py`\n- `app/static/index.html`\n- `tests/test_enrich_coverage.py` (new)\n\n## Acceptance\n- [ ] Coverage payload: total prospects, with_email, with_phone, neither, and per-provider `{name, enabled, status, found, unavailable_reason}`.\n- [ ] Percentages are computed server-side and internally consistent (parts sum to the whole).\n- [ ] Unavailable providers display with their reason, never as a 0% finding.\n- [ ] The research view renders the coverage block without breaking the existing 6 views.\n- [ ] Test asserts the arithmetic on a seeded fixture.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nCharts, exports, historical trends.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-07",
+      "wave": 2,
+      "area": "deliverability",
+      "priority": "p1",
+      "ready": true,
+      "depends_on": [],
+      "title": "Sending pool: multiple domains with round-robin selection",
+      "body": "## Goal\nAll mail leaves one Mailgun domain, so one reputation incident takes the whole funnel down. Give the sender a pool.\n\n## Context (verified)\n- `app/mailer.py:88` posts to `{mailgun_api_base}/{domain}/messages` with the domain from `app/config.py:44` (`mailgun_domain`).\n- `app/config.py:98-105` holds Mailgun credentials; `:166-181` contains boot refusals that must not be weakened.\n- Deploy must never rotate secrets.\n\n## Files\n- `db/schema.sql`\n- `app/mailer.py`\n- `app/config.py`\n- `tests/test_sending_pool.py` (new)\n\n## Acceptance\n- [ ] New table `sending_domains` (id, domain, provider, status, weight, daily_cap, created_at, disabled_reason).\n- [ ] Sender picks a domain by enabled status + weight, deterministically per message id so a retry lands on the same domain.\n- [ ] Zero enabled domains falls back to `mailgun_domain` and logs a warning - never a silent drop.\n- [ ] A disabled domain is skipped with its reason recorded on the message row.\n- [ ] Existing single-domain config still boots and sends unchanged (backward compatible).\n- [ ] Tests cover: single domain, two domains weighted, all disabled, retry determinism.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nDNS setup, warmup timing, failover to a second ESP.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-08",
+      "wave": 2,
+      "area": "deliverability",
+      "priority": "p1",
+      "ready": true,
+      "depends_on": ["LR-07"],
+      "title": "Per-domain daily caps and a ramp schedule",
+      "body": "## Goal\nA new domain that blasts its limit on day one is a burned domain. Ramp volume per domain instead.\n\n## Context (verified)\n- `app/compliance.py::check_send` already refuses on `daily_cap`; today that cap is global, not per domain.\n- `app/schedule.py` shows the existing gate style (quiet hours at `:253`).\n\n## Files\n- `app/compliance.py`\n- `app/sending.py` (new, or extend `app/schedule.py`)\n- `db/schema.sql`\n- `tests/test_send_ramp.py` (new)\n\n## Acceptance\n- [ ] Each domain has an effective cap for today = min(configured cap, ramp allowance for its age).\n- [ ] Ramp is a documented, config-driven table (e.g. day 1..30), defaulting to a conservative curve.\n- [ ] `check_send` returns a distinct refusal reason when the per-domain cap is hit, naming the domain.\n- [ ] Usage is counted from actual sends, not from enrollments.\n- [ ] Tests cover: day 1 cap, matured domain, cap reached, and the refusal reason string.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nAutomatic ramp adjustment based on engagement.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-09",
+      "wave": 2,
+      "area": "deliverability",
+      "priority": "p2",
+      "ready": true,
+      "depends_on": ["LR-07"],
+      "title": "Track bounce and complaint rates per domain, auto-pause a failing one",
+      "body": "## Goal\nDeliverability problems must be detected by the system, not by noticing that replies stopped.\n\n## Context (verified)\n- `POST /webhooks/mailgun/events` exists and receives bounce/complaint events.\n- There is no per-day, per-domain rollup table.\n\n## Files\n- `db/schema.sql`\n- `app/routes_webhooks.py`\n- `app/deliverability.py` (new)\n- `tests/test_deliverability_pause.py` (new)\n\n## Acceptance\n- [ ] New table `deliverability_daily` (date, domain, sent, delivered, bounced, complained, unique on date+domain).\n- [ ] Webhook events increment the correct rollup row idempotently (a replayed event must not double count).\n- [ ] A domain exceeding the hard-bounce threshold flips to `disabled` with a recorded reason the operator can see.\n- [ ] Thresholds are config with conservative defaults; disabling is written as an audit event.\n- [ ] Tests cover: bounce increments, replay idempotency, threshold breach -> disabled.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nRe-enabling a domain automatically; reputation APIs.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-10",
+      "wave": 2,
+      "area": "deliverability",
+      "priority": "p2",
+      "ready": true,
+      "depends_on": ["LR-07"],
+      "title": "Refuse to activate a sending domain with broken DNS",
+      "body": "## Goal\nResquared advertises zero DNS work. We cannot match that, but we can refuse to send from a domain whose SPF, DKIM or DMARC is missing - the actual cause of most deliverability disasters.\n\n## Context (verified)\n- `app/verify.py` already does DNS-ish verification for contacts; reuse its resolver style.\n- Nothing checks sending-domain DNS today.\n\n## Files\n- `app/deliverability.py`\n- a small admin route\n- `tests/test_domain_preflight.py` (new)\n\n## Acceptance\n- [ ] Preflight resolves SPF (TXT), DKIM selector (TXT) and DMARC policy, returning per-record pass/fail with raw record text.\n- [ ] Activating a domain requires a passing preflight, or an explicit `force` flag that records who forced it.\n- [ ] A failing check names the missing record and what to publish; never just says failed.\n- [ ] No network in tests - inject a fake resolver.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nAutomatically creating DNS records; registrar APIs.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-11",
+      "wave": 3,
+      "area": "ui",
+      "priority": "p1",
+      "ready": true,
+      "depends_on": [],
+      "title": "An inbox view so replies are actually seen",
+      "body": "## Goal\nReplies are already received and classified by the backend, but the SPA has no inbox - a reply is only found by reading email out of band. Cheapest large win in the backlog.\n\n## Context (verified)\n- `GET /api/messages` and `GET /api/messages/{message_id}` exist (`app/routes_ui.py:336`).\n- `POST /webhooks/mailgun/inbound` classifies intent in `app/routes_webhooks.py`.\n- `app/static/index.html` is an SPA with exactly 6 `data-view` blocks: overview, research, leads, sequences, outbox, voice. Follow that pattern; no framework, no build step.\n\n## Files\n- `app/static/index.html`\n- `app/routes_ui.py`\n- `tests/test_inbox_view.py` (new)\n\n## Acceptance\n- [ ] A 7th view `inbox` is registered the same way as the other six and is reachable from the nav.\n- [ ] Lists messages newest first with contact, business, intent and received time.\n- [ ] Filter by intent and by unread; filters reflected in the URL query so a view can be linked.\n- [ ] Opening a message shows the full body and the original outbound it replied to when available.\n- [ ] Empty state says what to do next, not just \"no data\".\n- [ ] Existing views still render; no console errors.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nSending replies, attachments, threading UI, mailbox sync.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-12",
+      "wave": 3,
+      "area": "ui",
+      "priority": "p2",
+      "ready": true,
+      "depends_on": ["LR-11"],
+      "title": "Reply in thread from the inbox",
+      "body": "## Goal\nAn interested reply that must be answered from another app is a lead lost to context switching.\n\n## Context (verified)\n- `app/mailer.py` sends via Mailgun; inbound events arrive through the webhook with headers.\n- `app/compliance.py::check_send` must still gate every outbound, including replies.\n\n## Files\n- `app/routes_ui.py`\n- `app/mailer.py`\n- `app/static/index.html`\n- `tests/test_inbox_reply.py` (new)\n\n## Acceptance\n- [ ] `POST /api/messages/{id}/reply` sends through the normal mailer path with `In-Reply-To` and `References` set from the stored inbound message.\n- [ ] The reply is stored as an outbound message linked to its parent; the thread renders in order.\n- [ ] Reply is blocked with a clear reason when the contact is suppressed, the domain is disabled, or the cap is hit - same vocabulary as `check_send`.\n- [ ] `DRY_RUN=1` writes the message without calling the provider.\n- [ ] Tests cover: successful reply, suppressed contact, dry run.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nTemplates, scheduling, attachments, AI drafting.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-13",
+      "wave": 3,
+      "area": "ui",
+      "priority": "p2",
+      "ready": true,
+      "depends_on": [],
+      "title": "Booking link in every campaign and reply",
+      "body": "## Goal\nEvery competitor closes the loop with a calendar. Today an interested prospect must be chased manually.\n\n## Context (verified)\n- No booking/calendar code exists (`calendly`, `cal.com`, `booking` greps: zero hits).\n- `app/ai.py` templates support merge fields.\n\n## Files\n- `app/config.py`\n- `app/ai.py`\n- `app/mailer.py`\n- `tests/test_booking_link.py` (new)\n\n## Acceptance\n- [ ] `BOOKING_URL` config is optional; when unset no booking line is added and nothing breaks.\n- [ ] When set, `{{booking_url}}` resolves in AI and template output, and the fallback template includes it.\n- [ ] The plain-text part of every send carries the URL as text, so it survives clients that strip links.\n- [ ] A template referencing `{{booking_url}}` while config is unset fails loudly in tests, and degrades to no-line at send time with a logged warning.\n- [ ] Tests cover: set, unset, plaintext presence.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nCalendar API integration, availability lookup, auto-booking.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-14",
+      "wave": 4,
+      "area": "experiments",
+      "priority": "p1",
+      "ready": true,
+      "depends_on": [],
+      "title": "Deterministic A/B assignment using the existing variant_of column",
+      "body": "## Goal\n`variant_of` has been in the schema with no consumer, so every campaign sends the same copy to everyone. Make variants real.\n\n## Context (verified)\n- `sequences` / `sequence_steps` carry `variant_of`; no application code reads it (grep found schema only).\n- `app/schedule.py` decides which step goes out; assignment belongs there.\n\n## Files\n- `app/schedule.py`\n- `app/pipeline.py`\n- `tests/test_variant_assignment.py` (new)\n\n## Acceptance\n- [ ] Each enrollment is assigned a variant once by a stable hash of enrollment id and persisted - the same lead never flips mid-sequence.\n- [ ] Assignment respects weights when configured, defaulting to even split.\n- [ ] A step with no sibling variant behaves exactly as today.\n- [ ] The chosen variant id is recorded on the outbound message for later analysis.\n- [ ] Tests cover: stable assignment across repeated calls, weight skew, no-variant case.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nWinner selection, statistics, UI.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-15",
+      "wave": 4,
+      "area": "experiments",
+      "priority": "p2",
+      "ready": true,
+      "depends_on": ["LR-14"],
+      "title": "Per-variant performance, not just aggregate counts",
+      "body": "## Goal\nYou cannot pick a winner from a total. Report replies and bounces split by variant.\n\n## Context (verified)\n- `/stats`, `/overview` and `/sequences/{id}/stats` return aggregate counts only.\n- Open tracking is deliberately not implemented - do not add pixels. Reply and bounce are the signals.\n\n## Files\n- `app/routes_campaigns.py`\n- `tests/test_variant_stats.py` (new)\n\n## Acceptance\n- [ ] `GET /api/sequences/{id}/variants` returns per-variant sent, replies, reply_rate, bounces, plus a sample-size warning below a configurable floor.\n- [ ] Rates are per variant, from that variant's own denominator.\n- [ ] Variants with zero sends return nulls, not zeros and not a divide-by-zero.\n- [ ] Response is stable enough to diff between runs.\n- [ ] Tests assert the arithmetic on a seeded fixture.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nSignificance testing, UI charts, open tracking.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-16",
+      "wave": 4,
+      "area": "experiments",
+      "priority": "p2",
+      "ready": true,
+      "depends_on": ["LR-15"],
+      "title": "Promote the winning variant once it is clearly ahead",
+      "body": "## Goal\nResquared advertises automatic winners. Do the honest version: promote only when the gap is real, and record why.\n\n## Context (verified)\n- LR-15 provides per-variant rates.\n- `sequences` has an activation concept via `/sequences/{id}/activate`.\n\n## Files\n- `app/schedule.py`\n- `app/routes_campaigns.py`\n- `tests/test_variant_promotion.py` (new)\n\n## Acceptance\n- [ ] Promotion requires a minimum sample per variant and a minimum absolute lift; both configurable.\n- [ ] When the bar is not met the system does nothing and records `no_decision` with the reason.\n- [ ] When met, the losing variant is deactivated (not deleted) and the decision is written to `activities` with the numbers that justified it.\n- [ ] Promotion is idempotent: running twice does not double-promote or re-log.\n- [ ] Tests cover: not enough data, clear winner, tie, idempotency.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nMulti-armed bandit optimisation, automatic copy generation.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-17",
+      "wave": 5,
+      "area": "reporting",
+      "priority": "p2",
+      "ready": true,
+      "depends_on": ["LR-15"],
+      "title": "Weekly digest: what happened and what to do next",
+      "body": "## Goal\nResquared ships a Monday digest. Ours should come from our own numbers and be blunt about what is broken.\n\n## Context (verified)\n- Counts needed already exist across `/api/overview`, `/api/stats` and sequence stats.\n- There is no email-report job in the tree.\n\n## Files\n- `app/digest.py` (new)\n- `scripts/digest_run.py` (new)\n- `tests/test_digest.py` (new)\n\n## Acceptance\n- [ ] Builds plain-text + HTML for a date range: sends, replies, reply rate, bounces, new prospects, enrichment coverage, and the top 3 actions ranked by expected impact.\n- [ ] Every number traces to a stored query; no invented benchmarks.\n- [ ] With no data in range it says so plainly instead of reporting zeros as success.\n- [ ] Rendering is pure and testable: given a fixture, output is deterministic.\n- [ ] Sending is separate from rendering and respects `DRY_RUN`.\n- [ ] Tests assert exact figures on a fixture.\n- [ ] `./scripts/test.sh` and `./scripts/e2e_local.sh` pass.\n\n## Out of scope\nScheduling/cron, industry benchmarks, PDF.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-18",
+      "wave": 6,
+      "area": "auth",
+      "priority": "p0",
+      "ready": false,
+      "depends_on": [],
+      "title": "Real session auth instead of one shared API token",
+      "body": "## Goal\nEvery request is authorised by a single shared `API_TOKEN`. A `users` table exists and nothing uses it. That blocks multi-tenant use and all client-facing access.\n\n## Why human-gated\nSecurity-sensitive and easy to get subtly wrong. Queued for design review, not handed to the autonomous loop.\n\n## Context (verified)\n- `app/config.py:166-181` refuses to boot in production without `API_TOKEN`.\n- `app/security.py` and a `users` table exist in `db/schema.sql`.\n- Webhooks authenticate by signing key, not user token - that path must not regress.\n\n## Acceptance (refine in review)\n- [ ] Password hashing with scrypt or argon2; no plaintext, no reversible storage.\n- [ ] Session cookie: HttpOnly, Secure, SameSite=Lax, rotated on login.\n- [ ] Login rate-limited and failures logged.\n- [ ] Service-to-service calls keep working via a separate machine credential.\n- [ ] `API_TOKEN` deprecated with a migration path and documented cutover.\n- [ ] Webhook auth unchanged and covered by a test.\n\n## Out of scope\nSSO, roles/permissions matrix, password reset email.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    },
+    {
+      "id": "LR-19",
+      "wave": 6,
+      "area": "auth",
+      "priority": "p1",
+      "ready": false,
+      "depends_on": ["LR-18"],
+      "title": "Enforce workspace scoping on every data route",
+      "body": "## Goal\nMost routes accept `workspace_id` as a query parameter, so the caller decides what they can see. Tolerable with one operator, unacceptable with two.\n\n## Why human-gated\nA missed route leaks another client's data. Needs a deliberate inventory, not a best-effort sweep.\n\n## Context (verified)\n- Routes take `workspace_id` from the query string (e.g. `GET /api/tasks?workspace_id=...`).\n- ~60 routes across `app/routes_*.py`.\n- `workspaces`, `workspace_businesses`, `workspace_clients` tables exist.\n\n## Acceptance (refine in review)\n- [ ] Workspace derives from the authenticated session; a mismatched caller-supplied `workspace_id` is rejected, not trusted.\n- [ ] Every tenant-data route is enumerated in a test with an explicit assertion.\n- [ ] A test attempts cross-workspace reads and expects 403/404 on each.\n- [ ] Admin/internal endpoints are listed and separately protected.\n\n## Out of scope\nGranular per-record permissions.\n\n## Verify\n```\n./scripts/test.sh\n./scripts/e2e_local.sh\n```"
+    }
+  ]
+}

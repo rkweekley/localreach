@@ -10,3 +10,8 @@ venv/
 outbox/
 .pytest_cache/
 .DS_Store
+
+# autopilot loop runtime
+.autopilot-pause
+.autopilot-lock/
+.autopilot-iter.log

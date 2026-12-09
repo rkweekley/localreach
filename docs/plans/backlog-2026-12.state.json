@@ -1,0 +1,97 @@
+{
+  "LR-01": {
+    "number": 2,
+    "title": "Contact provenance and an enrichment ledger",
+    "url": "https://github.com/rkweekley/localreach/issues/2"
+  },
+  "LR-02": {
+    "number": 3,
+    "title": "Find a business email from its own website",
+    "url": "https://github.com/rkweekley/localreach/issues/3"
+  },
+  "LR-03": {
+    "number": 4,
+    "title": "Extract phone numbers and owner names with evidence",
+    "url": "https://github.com/rkweekley/localreach/issues/4"
+  },
+  "LR-04": {
+    "number": 5,
+    "title": "Enrichment provider registry with opt-in and honest unavailability",
+    "url": "https://github.com/rkweekley/localreach/issues/5"
+  },
+  "LR-05": {
+    "number": 6,
+    "title": "Backfill enrichment for prospects already discovered",
+    "url": "https://github.com/rkweekley/localreach/issues/6"
+  },
+  "LR-06": {
+    "number": 7,
+    "title": "Report enrichment coverage instead of hiding it",
+    "url": "https://github.com/rkweekley/localreach/issues/7"
+  },
+  "LR-07": {
+    "number": 8,
+    "title": "Sending pool: multiple domains with round-robin selection",
+    "url": "https://github.com/rkweekley/localreach/issues/8"
+  },
+  "LR-08": {
+    "number": 9,
+    "title": "Per-domain daily caps and a ramp schedule",
+    "url": "https://github.com/rkweekley/localreach/issues/9"
+  },
+  "LR-09": {
+    "number": 10,
+    "title": "Track bounce and complaint rates per domain, auto-pause a failing one",
+    "url": "https://github.com/rkweekley/localreach/issues/10"
+  },
+  "LR-10": {
+    "number": 11,
+    "title": "Refuse to activate a sending domain with broken DNS",
+    "url": "https://github.com/rkweekley/localreach/issues/11"
+  },
+  "LR-11": {
+    "number": 12,
+    "title": "An inbox view so replies are actually seen",
+    "url": "https://github.com/rkweekley/localreach/issues/12"
+  },
+  "LR-12": {
+    "number": 13,
+    "title": "Reply in thread from the inbox",
+    "url": "https://github.com/rkweekley/localreach/issues/13"
+  },
+  "LR-13": {
+    "number": 14,
+    "title": "Booking link in every campaign and reply",
+    "url": "https://github.com/rkweekley/localreach/issues/14"
+  },
+  "LR-14": {
+    "number": 15,
+    "title": "Deterministic A/B assignment using the existing variant_of column",
+    "url": "https://github.com/rkweekley/localreach/issues/15"
+  },
+  "LR-15": {
+    "number": 16,
+    "title": "Per-variant performance, not just aggregate counts",
+    "url": "https://github.com/rkweekley/localreach/issues/16"
+  },
+  "LR-16": {
+    "number": 17,
+    "title": "Promote the winning variant once it is clearly ahead",
+    "url": "https://github.com/rkweekley/localreach/issues/17"
+  },
+  "LR-17": {
+    "number": 18,
+    "title": "Weekly digest: what happened and what to do next",
+    "url": "https://github.com/rkweekley/localreach/issues/18"
+  },
+  "LR-18": {
+    "number": 19,
+    "title": "Real session auth instead of one shared API token",
+    "url": "https://github.com/rkweekley/localreach/issues/19"
+  },
+  "LR-19": {
+    "number": 20,
+    "title": "Enforce workspace scoping on every data route",
+    "url": "https://github.com/rkweekley/localreach/issues/20"
+  }
+}
