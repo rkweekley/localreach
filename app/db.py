@@ -148,6 +148,17 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("contacts", "source_url", "TEXT"),
     ("contacts", "confidence", "INTEGER CHECK (confidence IS NULL OR (confidence BETWEEN 0 AND 100))"),
     ("contacts", "verify_status", "TEXT NOT NULL DEFAULT 'unverified'"),
+    # --- phone capture (LR-03) ----------------------------------------------
+    # A call step is worthless without a number, and a number with no page
+    # behind it is a number nobody can defend on the phone. `phone` is stored
+    # E.164 so dialers, exports and dedupe agree; `phone_source` names the
+    # extraction method (tel_link | website_text) and `phone_url` the page that
+    # printed the digits. The default keeps every legacy row and every insert
+    # path that has not looked at a website honest: nothing is claimed until an
+    # extractor actually saw the number.
+    ("contacts", "phone", "TEXT"),
+    ("contacts", "phone_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("contacts", "phone_url", "TEXT"),
 ]
 
 

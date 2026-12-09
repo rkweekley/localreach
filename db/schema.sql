@@ -74,6 +74,13 @@ CREATE TABLE IF NOT EXISTS contacts (
   source_url    TEXT,                  -- the page that printed the address, when there was one
   confidence    INTEGER CHECK (confidence IS NULL OR (confidence BETWEEN 0 AND 100)),
   verify_status TEXT NOT NULL DEFAULT 'unverified', -- verified | risky | invalid | unverified
+  -- Phone capture (LR-03). Same rule as the address above: a call step needs
+  -- a number a human can dial, so it is stored E.164 (`+17406014482`) with the
+  -- method that produced it and the page that printed it. A row no extractor
+  -- has looked at keeps 'unknown' rather than implying a number was checked.
+  phone         TEXT,
+  phone_source  TEXT NOT NULL DEFAULT 'unknown', -- tel_link | website_text | manual | unknown
+  phone_url     TEXT,                  -- the page that printed the number
   linkedin      TEXT,
   is_primary    INTEGER DEFAULT 0,
   created_at    TEXT NOT NULL
