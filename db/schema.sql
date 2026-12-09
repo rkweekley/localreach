@@ -169,6 +169,9 @@ CREATE TABLE IF NOT EXISTS messages (
   sending_note  TEXT,
   sent_at       TEXT,
   received_at   TEXT,
+  -- First time a human opened this message in the Inbox view. NULL means nobody
+  -- has read it yet; that is the only honest definition of "unread" available.
+  read_at       TEXT,
   created_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_msg_thread ON messages (thread_key);

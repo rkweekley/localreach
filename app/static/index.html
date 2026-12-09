@@ -55,6 +55,28 @@
   .nav button:hover{background:var(--panel-2);color:var(--text)}
   .nav button.on{background:#1b2740;color:#fff}
   .nav .ico{width:16px;text-align:center;opacity:.9}
+  /* Unread count on the nav: replies are only useful if someone notices them,
+     and a number in the rail is the cheapest possible interruption. Hidden at
+     zero so an empty inbox does not shout. */
+  .nav .badge{margin-left:auto;min-width:18px;height:18px;padding:0 5px;border-radius:999px;
+    background:var(--accent);color:#08101c;font:700 11px/1 var(--mono);display:inline-flex;
+    align-items:center;justify-content:center}
+  /* Filter chips: a chip's active state and the URL query are the same fact, so
+     the chip set is rebuilt from the response facets on every load rather than
+     being toggled in place. */
+  .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+    border:1px solid var(--line);background:transparent;color:var(--muted);font-size:12px;
+    font-weight:600;cursor:pointer}
+  .chip:hover{color:var(--text);border-color:#33415a;background:var(--panel-2)}
+  .chip.on{background:#1b2740;border-color:var(--accent);color:#fff}
+  .chip .n{font-family:var(--mono);font-weight:500;opacity:.75}
+  .ib-unread{width:7px;height:7px;border-radius:50%;background:var(--accent);display:inline-block}
+  .ib-preview{color:var(--muted);font-size:12px;margin-top:3px;max-width:52ch;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .msg-body{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d121b;
+    border:1px solid var(--line);border-radius:8px;padding:12px;margin:0;
+    font-family:inherit;font-size:13px;max-height:340px;overflow:auto}
   .rail-foot{margin-top:auto;padding:10px;border-top:1px solid var(--line);color:var(--muted);font-size:11.5px;display:grid;gap:6px}
   .main{display:flex;flex-direction:column;min-width:0;min-height:0}
   .topbar{display:flex;align-items:center;gap:10px;padding:12px 20px;border-bottom:1px solid var(--line);
@@ -199,6 +221,7 @@
     <div class="brand"><span class="mark">LR</span> LocalReach</div>
     <nav class="nav" id="nav">
       <button data-view="overview" class="on"><span class="ico">◧</span> Overview</button>
+      <button data-view="inbox"><span class="ico">↩</span> Inbox<span class="badge" id="navInbox" hidden>0</span></button>
       <button data-view="leads"><span class="ico">◎</span> Leads</button>
       <button data-view="research"><span class="ico">✧</span> Research</button>
       <button data-view="sequences"><span class="ico">⇉</span> Sequences</button>
@@ -255,7 +278,12 @@ const state = {
   sender: "",
   loading: false,
   pending: null,   // filter a tile wants applied when its view renders
+  // Inbox filters are the only view state that outlives a reload: they are
+  // mirrored into the URL query so a narrowed inbox can be linked to.
+  inbox: { intent: "", unread: false, unreadTotal: 0 },
 };
+
+const VIEWS = ["overview", "inbox", "leads", "research", "sequences", "outbox", "voice"];
 
 /* ---------------- transport ---------------- */
 async function api(path, opts = {}) {
@@ -275,6 +303,39 @@ async function api(path, opts = {}) {
 }
 const q = (o) => Object.entries(o).filter(([, v]) => v !== "" && v !== null && v !== undefined && v !== false)
   .map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
+
+/* ---------------- url state ---------------- */
+// The view and the inbox filters are written to the address bar so a narrowed
+// inbox is linkable and survives a reload. `state` stays the runtime source of
+// truth; the URL is read exactly once, at startup, and written from then on.
+function readUrl() {
+  const p = new URLSearchParams(location.search);
+  const view = p.get("view");
+  return {
+    view: VIEWS.includes(view) ? view : "overview",
+    intent: p.get("intent") || "",
+    unread: p.get("unread") === "1",
+  };
+}
+function syncUrl() {
+  const p = new URLSearchParams();
+  if (state.view !== "overview") p.set("view", state.view);
+  if (state.view === "inbox") {
+    if (state.inbox.intent) p.set("intent", state.inbox.intent);
+    if (state.inbox.unread) p.set("unread", "1");
+  }
+  const qs = p.toString();
+  const url = location.pathname + (qs ? "?" + qs : "") + location.hash;
+  if (url !== location.pathname + location.search + location.hash) {
+    history.replaceState(null, "", url);
+  }
+}
+{
+  const u = readUrl();
+  state.view = u.view;
+  state.inbox.intent = u.intent;
+  state.inbox.unread = u.unread;
+}
 
 /* ---------------- ui helpers ---------------- */
 function toast(msg, kind = "") {
@@ -321,11 +382,11 @@ $("#nav").addEventListener("click", (e) => {
 });
 
 // One way to move between views. Tiles, feed rows and "Open outbox" all route
-// through here so the nav highlight and the pending filter can never disagree.
+// through here so the nav highlight and the URL can never disagree with what is
+// on screen.
 function go(view, opts) {
   state.view = view;
   state.pending = opts || null;
-  [...$("#nav").children].forEach((x) => x.classList.toggle("on", x.dataset.view === view));
   render();
 }
 $("#btnRefresh").addEventListener("click", () => boot(true));
@@ -333,6 +394,10 @@ $("#btnLock").addEventListener("click", () => lock(""));
 $("#wsSelect").addEventListener("change", (e) => {
   state.ws = e.target.value; store.ws = state.ws;
   state.selected.clear(); state.seqId = null;
+  // Filters are per-inbox, not per-app: carrying an intent filter across a
+  // workspace switch would show an empty list and look like a bug.
+  state.inbox.intent = ""; state.inbox.unread = false;
+  refreshInboxBadge();
   render();
 });
 
@@ -351,6 +416,11 @@ async function boot(silent = false) {
     $("#emptyNewWs").onclick = newWorkspaceModal;
     return;
   }
+  // Honour the workspace the operator was last in. Without this a reload -
+  // including the reload a shared ?view=inbox&intent=... link triggers - drops
+  // them into whatever workspace happens to sort first, so a link to a filtered
+  // inbox would open a different mailbox entirely.
+  if (!state.ws) state.ws = store.ws || "";
   if (!state.workspaces.some((w) => w.id === state.ws)) state.ws = state.workspaces[0].id;
   store.ws = state.ws;
   $("#wsSelect").innerHTML = state.workspaces.map((w) =>
@@ -368,6 +438,9 @@ async function boot(silent = false) {
     $("#footMode").textContent = ws.dry_run ? "DRY_RUN=1" : "DRY_RUN=0";
   }
   if (!silent) toast("Connected", "ok");
+  // The unread count is decoration on the rail; a failure must never block the
+  // shell from rendering, so it is fired and forgotten.
+  refreshInboxBadge();
   await render();
 }
 
@@ -377,10 +450,15 @@ async function render() {
   const v = $("#view");
   v.innerHTML = '<div class="empty">Loading…</div>';
   try {
-    const known = ["overview", "leads", "research", "sequences", "outbox", "voice"];
     // A tile must never be able to blank the app: an unknown view falls back.
-    if (!known.includes(state.view)) state.view = "overview";
+    if (!VIEWS.includes(state.view)) state.view = "overview";
+    // The rail highlight and the address bar are derived from state.view, not
+    // set by whoever navigated, so `go`, a reload from a link and the browser's
+    // back button all end up painting the same nav item.
+    [...$("#nav").children].forEach((x) => x.classList.toggle("on", x.dataset.view === state.view));
+    syncUrl();
     if (state.view === "overview") await viewOverview(v);
+    else if (state.view === "inbox") await viewInbox(v);
     else if (state.view === "leads") await viewLeads(v);
     else if (state.view === "research") await viewResearch(v);
     else if (state.view === "sequences") await viewSequences(v);
@@ -388,6 +466,181 @@ async function render() {
     else if (state.view === "voice") await viewVoice(v);
   } catch (err) {
     v.innerHTML = '<div class="panel"><div class="empty">Could not load this view: ' + esc(err.message) + "</div></div>";
+  }
+}
+
+/* ---------------- inbox ---------------- */
+// Replies get their own screen instead of hiding among sent mail: this is the
+// one view where "someone answered you" is the unit of work. The only write it
+// performs is read state, because opening a reply is the only honest signal
+// that a human actually saw it.
+const INTENT_TONE = {
+  interested: "ok", question: "info", ooo: "warn", not_interested: "bad",
+  wrong_person: "warn", unsubscribe: "bad", unclassified: "info",
+};
+function intentPill(intent) {
+  const key = (intent || "").trim() || "unclassified";
+  return '<span class="pill ' + (INTENT_TONE[key] || "info") + '">' + esc(key.replace(/_/g, " ")) + "</span>";
+}
+function paintInboxBadge() {
+  const el = $("#navInbox");
+  if (!el) return;
+  const n = state.inbox.unreadTotal || 0;
+  el.textContent = n > 99 ? "99+" : String(n);
+  el.hidden = n === 0;
+}
+async function refreshInboxBadge() {
+  if (!state.ws) return;
+  try {
+    const d = await api("/api/inbox?" + q({workspace_id: state.ws, limit: 1}));
+    state.inbox.unreadTotal = d.unread;
+    paintInboxBadge();
+  } catch (err) { /* a badge that cannot load must not take the shell down */ }
+}
+function ibChip(key, label, n, on) {
+  return '<button class="chip' + (on ? " on" : "") + '" data-chip="' + esc(key) + '">' +
+    esc(label) + (n === 0 || n === null || n === undefined ? "" : '<span class="n">' + nfmt(n) + "</span>") +
+    "</button>";
+}
+function inboxRow(m) {
+  const contact = m.contact_name || m.from_email || "(unknown sender)";
+  return '<tr data-mid="' + esc(m.id) + '" tabindex="0">' +
+    "<td>" + (m.read_at ? "" : '<span class="ib-unread" title="Unread"></span>') + "</td>" +
+    '<td><div class="feed-t">' + esc(contact) + "</div>" +
+      '<div class="feed-d">' + esc(m.from_email || "") + "</div></td>" +
+    '<td class="muted">' + esc(m.business_name || "—") + "</td>" +
+    "<td>" + intentPill(m.intent) + "</td>" +
+    '<td class="muted" style="white-space:nowrap">' + esc(dt(m.received_at || m.created_at)) + "</td>" +
+    '<td><div class="feed-t">' + esc(m.subject || "(no subject)") + "</div>" +
+      '<div class="ib-preview">' + esc(m.preview || "") + "</div></td>" +
+    "</tr>";
+}
+function inboxEmpty() {
+  const f = state.inbox;
+  if (f.intent || f.unread) {
+    // An empty result is almost always the filter, not an empty mailbox. Saying
+    // which filter is on and offering to drop it stops the operator concluding
+    // that a reply they know exists has vanished.
+    return '<div class="empty"><h3>No replies match this filter</h3>' +
+      '<p class="muted">The inbox is narrowed to ' +
+      esc(f.unread ? "unread only" : 'intent "' + f.intent.replace(/_/g, " ") + '"') +
+      ". Other replies may still exist — clear the filter to see them.</p>" +
+      '<button class="btn ghost sm" id="ibClear" style="margin-top:12px">Clear filter</button></div>';
+  }
+  return '<div class="empty"><h3>No replies yet</h3>' +
+    "<p class=\"muted\">Replies arrive here automatically once a prospect answers an outreach email. " +
+    "Nothing to configure: the inbound webhook classifies each reply by intent and files it on this screen. " +
+    "To get the first one, import a lead, run research to confirm a contact, then enroll that contact " +
+    "in a sequence and send.</p>" +
+    '<div class="row" style="justify-content:center;margin-top:14px">' +
+    '<button class="btn sm" data-go="leads">Import a lead</button>' +
+    '<button class="btn ghost sm" data-go="sequences">Open sequences</button></div></div>';
+}
+function ibClear() {
+  state.inbox.intent = "";
+  state.inbox.unread = false;
+  syncUrl();
+  loadInbox();
+}
+async function loadInbox() {
+  const list = $("#ibList"), chips = $("#ibChips");
+  if (!list) return;
+  const f = state.inbox;
+  let d;
+  try {
+    d = await api("/api/inbox?" + q({
+      workspace_id: state.ws, intent: f.intent, unread: f.unread ? 1 : "", limit: 100,
+    }));
+  } catch (err) {
+    list.innerHTML = '<div class="empty">Could not load replies: ' + esc(err.message) + "</div>";
+    return;
+  }
+  f.unreadTotal = d.unread;
+  paintInboxBadge();
+  if (chips) {
+    chips.innerHTML = ibChip("", "All", d.total, !f.intent && !f.unread) +
+      ibChip("__unread", "Unread", d.unread, f.unread) +
+      d.intents.map((x) => ibChip(x.intent, x.intent.replace(/_/g, " "), x.n, f.intent === x.intent)).join("");
+    chips.onclick = (e) => {
+      const b = e.target.closest("button[data-chip]");
+      if (!b) return;
+      const k = b.dataset.chip;
+      if (k === "__unread") f.unread = !f.unread;
+      else f.intent = k;
+      syncUrl();
+      loadInbox();
+    };
+  }
+  if (!d.count) {
+    list.innerHTML = inboxEmpty();
+    const clr = $("#ibClear");
+    if (clr) clr.onclick = ibClear;
+    list.querySelectorAll("[data-go]").forEach((el) => { el.onclick = () => go(el.dataset.go); });
+    return;
+  }
+  list.innerHTML =
+    "<table><thead><tr><th></th><th>Contact</th><th>Business</th><th>Intent</th>" +
+    "<th>Received</th><th>Subject</th></tr></thead><tbody>" +
+    d.results.map(inboxRow).join("") + "</tbody></table>" +
+    (d.total > d.count
+      ? '<div class="panel-b muted">Showing the newest ' + d.count + " of " + nfmt(d.total) + " replies.</div>"
+      : "");
+  list.querySelectorAll("tr[data-mid]").forEach((tr) => {
+    tr.onclick = () => openReply(tr.dataset.mid);
+    tr.onkeydown = (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openReply(tr.dataset.mid); }
+    };
+  });
+}
+async function openReply(id) {
+  let m;
+  try { m = await api("/api/inbox/" + encodeURIComponent(id)); }
+  catch (err) { return toast(err.message, "bad"); }
+  // Mark read before showing the body: if the write fails the operator still
+  // reads the mail, but a refresh can never resurrect an unread dot that was
+  // there when the reply scrolled past.
+  if (!m.read_at) {
+    try {
+      m.read_at = (await api("/api/inbox/" + encodeURIComponent(id) + "/read", { method: "POST" })).read_at;
+      refreshInboxBadge();
+    } catch (err) { /* losing read state is better than losing the message */ }
+  }
+  const p = m.parent;
+  const who = m.contact_name || m.from_email || "unknown sender";
+  openModal("Reply from " + who,
+    '<div class="grid cards">' +
+      info("Contact", who) +
+      info("Business", m.business_name || "—") +
+      info("Received", dt(m.received_at || m.created_at)) +
+      info("Intent", (m.intent || "unclassified").replace(/_/g, " ")) +
+    "</div>" +
+    (m.subject ? '<div class="panel-h" style="margin-top:14px;padding:10px 0"><h3>' +
+      esc(m.subject) + "</h3></div>" : "") +
+    '<pre class="msg-body">' + esc(m.body || "(no body received)") + "</pre>" +
+    (p
+      ? '<div class="panel-h" style="margin-top:16px;padding:10px 0">' +
+          "<h3>The message this replied to</h3>" +
+          '<span class="pill info">' + esc(dt(p.sent_at || p.created_at)) + "</span></div>" +
+        '<pre class="msg-body">' + esc(p.subject || "(no subject)") + "\n\n" + esc(p.body || "(no body)") + "</pre>"
+      : '<p class="muted" style="margin:14px 0 0">The sent message this replied to was not found. ' +
+        "Replies are matched by Message-Id, then by thread; mail sent outside LocalReach has neither.</p>"),
+    '<button class="btn ghost" data-close>Close</button>');
+}
+async function viewInbox(v) {
+  v.innerHTML =
+    '<div class="h"><div><h2>Inbox</h2>' +
+      "<p>Replies that have already arrived and been classified. Opening one marks it read.</p></div>" +
+      '<div class="row"><button class="btn ghost sm" id="ibRefresh">Refresh</button></div></div>' +
+    '<div class="panel"><div class="panel-h"><h3>Replies</h3>' +
+      '<div class="chips" id="ibChips"></div></div>' +
+      '<div id="ibList"><div class="empty">Loading…</div></div></div>';
+  $("#ibRefresh").onclick = () => loadInbox();
+  await loadInbox();
+  if (state.pending && state.pending.intent) {
+    state.inbox.intent = state.pending.intent;
+    state.pending = null;
+    syncUrl();
+    await loadInbox();
   }
 }
 
