@@ -220,6 +220,203 @@ def enrichment_providers():
     return enrich_registry.coverage()
 
 
+# Which stored provenance values each provider is allowed to be credited with.
+# A contact written by the built-in extractor records `source='website'` next to
+# the address and `phone_source` in ('tel_link', 'website_text') next to the
+# number (see db/schema.sql). A provider that is not listed here still runs and
+# still writes contacts; it is simply never credited with a find, because the
+# ledger cannot prove it produced one. Credits are therefore conservative:
+# a find nobody can attribute counts toward coverage but toward no provider.
+PROVIDER_CREDITS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "website": (("website",), ("tel_link", "website_text")),
+}
+
+# The partition of every prospect. `both` is a bucket, not a double count, so
+# the four bucket counts always add up to the total and the percentages always
+# add up to 100. Reporting `with_email + with_phone + neither` would look right
+# and quietly over-count every prospect that has both.
+BUCKETS = ("email_only", "phone_only", "both", "neither")
+
+
+def _scope_where(workspace_id: str, campaign_id: str) -> tuple[str, tuple]:
+    """The SQL predicate that selects the prospects in scope, plus its params.
+
+    Scope is one workspace (the app has exactly one) and, when the operator
+    asks, a single campaign.
+    """
+    sql = "c.workspace_id=?"
+    params: list[Any] = [workspace_id]
+    if campaign_id:
+        sql += " AND p.campaign_id=?"
+        params.append(campaign_id)
+    return sql, tuple(params)
+
+
+def _coverage_counts(conn, where: str, params: tuple) -> dict:
+    """Count prospects by contactability, and split `neither` by whether we looked.
+
+    A prospect whose business was never enriched and one whose site was read and
+    printed nothing are both uncontactable, but they call for opposite actions
+    (run enrichment vs. accept the gap), so `neither` carries that split.
+    """
+    row = _row(conn.execute(
+        "SELECT COUNT(*) AS prospects,"
+        " SUM(CASE WHEN EXISTS(SELECT 1 FROM contacts ct"
+        "   WHERE ct.business_id=p.business_id AND ct.email IS NOT NULL AND TRIM(ct.email)<>'')"
+        "   THEN 1 ELSE 0 END) AS with_email,"
+        " SUM(CASE WHEN EXISTS(SELECT 1 FROM contacts ct"
+        "   WHERE ct.business_id=p.business_id AND ct.phone IS NOT NULL AND TRIM(ct.phone)<>'')"
+        "   THEN 1 ELSE 0 END) AS with_phone,"
+        " SUM(CASE WHEN EXISTS(SELECT 1 FROM contacts ct"
+        "   WHERE ct.business_id=p.business_id AND ct.email IS NOT NULL AND TRIM(ct.email)<>'')"
+        "   AND EXISTS(SELECT 1 FROM contacts ct"
+        "   WHERE ct.business_id=p.business_id AND ct.phone IS NOT NULL AND TRIM(ct.phone)<>'')"
+        "   THEN 1 ELSE 0 END) AS with_both,"
+        " SUM(CASE WHEN b.enrich_attempted_at IS NULL"
+        "   AND NOT EXISTS(SELECT 1 FROM contacts ct WHERE ct.business_id=p.business_id)"
+        "   THEN 1 ELSE 0 END) AS neither_unattempted"
+        " FROM campaign_prospects p JOIN campaigns c ON c.id=p.campaign_id"
+        " JOIN businesses b ON b.id=p.business_id"
+        f" WHERE {where}", params)) or {}
+
+    total = int(row.get("prospects") or 0)
+    with_email = int(row.get("with_email") or 0)
+    with_phone = int(row.get("with_phone") or 0)
+    both = int(row.get("with_both") or 0)
+    neither = total - with_email - with_phone + both
+    buckets = {
+        "email_only": with_email - both,
+        "phone_only": with_phone - both,
+        "both": both,
+        "neither": neither,
+    }
+    return {
+        "prospects": total,
+        "with_email": with_email,
+        "with_phone": with_phone,
+        "with_both": both,
+        "neither": neither,
+        "neither_attempted": neither - int(row.get("neither_unattempted") or 0),
+        "neither_unattempted": int(row.get("neither_unattempted") or 0),
+        "buckets": buckets,
+        "pct": _percentages(buckets, total),
+    }
+
+
+def _percentages(buckets: dict, total: int) -> dict:
+    """Percentages that add up to exactly 100.0 when there are prospects.
+
+    Rounding each bucket independently drifts (three thirds sum to 99.9), and a
+    coverage block whose parts do not add up is a block an operator stops
+    trusting. So the last bucket absorbs the residual instead.
+    """
+    if not total:
+        return {name: 0.0 for name in BUCKETS}
+    pct = {name: round(100.0 * buckets[name] / total, 1) for name in BUCKETS}
+    residual = round(100.0 - sum(pct.values()), 1)
+    if residual:
+        biggest = max(BUCKETS, key=lambda name: buckets[name])
+        pct[biggest] = round(pct[biggest] + residual, 1)
+    return pct
+
+
+def _provider_coverage(conn, where: str, params: tuple) -> list[dict]:
+    """Every provider's status, plus how many prospects it can be credited for.
+
+    `found` is `None` - not `0` - when the provider could not run. A provider
+    that is switched off never looked, so reporting it as a 0% finding would
+    blame the prospect for the provider's absence.
+    """
+    rows: list[dict] = []
+    for provider in enrich_registry.describe():
+        name = provider["name"]
+        unavailable = provider["status"] == "unavailable"
+        entry = {
+            "name": name,
+            "label": provider.get("label") or name,
+            "enabled": bool(provider.get("enabled")),
+            "status": provider["status"],
+            "found": None,
+            "unavailable_reason": "" if not unavailable else (provider.get("reason") or "unavailable"),
+        }
+        emails, phones = PROVIDER_CREDITS.get(name, ((), ()))
+        if not unavailable:
+            clauses = []
+            args: list[Any] = []
+            if emails:
+                marks = ",".join("?" * len(emails))
+                clauses.append(
+                    "(ct.email IS NOT NULL AND TRIM(ct.email)<>''"
+                    f" AND (ct.email_source IN ({marks}) OR ct.source IN ({marks})))"
+                )
+                args.extend(list(emails) * 2)
+            if phones:
+                marks = ",".join("?" * len(phones))
+                clauses.append(
+                    "(ct.phone IS NOT NULL AND TRIM(ct.phone)<>''"
+                    f" AND ct.phone_source IN ({marks}))"
+                )
+                args.extend(phones)
+            if clauses:
+                got = _row(conn.execute(
+                    "SELECT COUNT(DISTINCT p.id) AS n FROM campaign_prospects p"
+                    " JOIN campaigns c ON c.id=p.campaign_id"
+                    " JOIN contacts ct ON ct.business_id=p.business_id"
+                    f" WHERE {where} AND ({' OR '.join(clauses)})",
+                    params + tuple(args))) or {}
+                entry["found"] = int(got.get("n") or 0)
+            else:
+                # Enabled and available, but no stored value can be traced to it,
+                # so the honest answer is "nothing attributable", not a guess.
+                entry["found"] = 0
+        rows.append(entry)
+    return rows
+
+
+@router.get("/enrichment/coverage")
+def enrichment_coverage(campaign_id: str = Query("", description="limit to one campaign")):
+    """How many prospects are actually contactable - per campaign, per provider.
+
+    The discovery stats used to answer this with one number
+    (`contact_completeness`) that counted phone numbers only, so an operator
+    could not tell "we have 40% coverage" from "the email finder is switched
+    off". This returns the whole picture: the prospect partition (email only,
+    phone only, both, neither), the same numbers per campaign, and every
+    provider's status with its reason when it cannot run. Percentages are
+    computed here, not in the browser, so the UI cannot drift from the ledger.
+    """
+    conn = db.connect()
+    try:
+        ws = _workspace(conn)
+        where, params = _scope_where(ws["id"], campaign_id)
+        if campaign_id:
+            _campaign(conn, campaign_id)
+        totals = _coverage_counts(conn, where, params)
+        by_campaign = _rows(conn.execute(
+            "SELECT c.id AS campaign_id, c.name, COUNT(*) AS prospects"
+            " FROM campaign_prospects p JOIN campaigns c ON c.id=p.campaign_id"
+            f" WHERE {where}"
+            " GROUP BY c.id, c.name ORDER BY c.name", params))
+        for row in by_campaign:
+            row.update(_coverage_counts(conn, "c.workspace_id=? AND p.campaign_id=?",
+                                        (ws["id"], row["campaign_id"])))
+        providers = _provider_coverage(conn, where, params)
+    finally:
+        conn.close()
+
+    contactable = totals["prospects"] - totals["neither"]
+    return {
+        "workspace_id": ws["id"],
+        "campaign_id": campaign_id,
+        "totals": totals,
+        "contactable": contactable,
+        "contactable_pct": round(100.0 * contactable / totals["prospects"], 1)
+        if totals["prospects"] else 0.0,
+        "by_campaign": by_campaign,
+        "providers": providers,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # campaigns
 # --------------------------------------------------------------------------- #
@@ -801,12 +998,13 @@ def discovery_stats():
         ws = _workspace(conn)
         totals = _row(conn.execute(
             "SELECT COUNT(*) AS discovered,"
-            " SUM(CASE WHEN score>=75 THEN 1 ELSE 0 END) AS high,"
-            " SUM(CASE WHEN score>=60 AND score<75 THEN 1 ELSE 0 END) AS qualified,"
-            " ROUND(AVG(score),1) AS avg_score,"
-            " SUM(CASE WHEN signal_count>0 THEN 1 ELSE 0 END) AS with_signals,"
-            " SUM(CASE WHEN status='promoted' THEN 1 ELSE 0 END) AS promoted,"
-            " SUM(CASE WHEN phone IS NOT NULL AND phone<>'' THEN 1 ELSE 0 END) AS has_phone"
+            " SUM(CASE WHEN p.score>=75 THEN 1 ELSE 0 END) AS high,"
+            " SUM(CASE WHEN p.score>=60 AND p.score<75 THEN 1 ELSE 0 END) AS qualified,"
+            " ROUND(AVG(p.score),1) AS avg_score,"
+            " SUM(CASE WHEN p.signal_count>0 THEN 1 ELSE 0 END) AS with_signals,"
+            " SUM(CASE WHEN p.status='promoted' THEN 1 ELSE 0 END) AS promoted,"
+            " SUM(CASE WHEN EXISTS(SELECT 1 FROM contacts ct WHERE ct.business_id=p.business_id"
+            "   AND ct.phone IS NOT NULL AND TRIM(ct.phone)<>'') THEN 1 ELSE 0 END) AS has_phone"
             " FROM campaign_prospects p JOIN campaigns c ON c.id=p.campaign_id"
             " WHERE c.workspace_id=?", (ws["id"],))) or {}
         by_industry = _rows(conn.execute(
@@ -840,6 +1038,10 @@ def discovery_stats():
         r["limitations"] = _loads(r.get("limitations"), []) or []
     totals = totals or {}
     discovered = totals.get("discovered") or 0
+    # Kept for the old dashboard, and deliberately the crudest possible reading:
+    # share of prospects with any phone number. It is not coverage - it ignores
+    # email and it cannot say whether a gap is the data's fault or a provider's -
+    # so /api/discovery/enrichment/coverage is the number to show an operator.
     totals["contact_completeness"] = round(100.0 * (totals.get("has_phone") or 0) / discovered, 1) \
         if discovered else 0.0
     return {"totals": totals, "by_industry": by_industry, "by_area": by_area,

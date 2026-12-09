@@ -96,6 +96,21 @@ case "$body" in
   *)                    echo "  FAIL enrichment payload: ${body:0:160}"; fail=1 ;;
 esac
 
+# Coverage must be answerable before any workspace exists - 409 ("finish
+# onboarding first") is the honest answer, not a 500 and not a zero. The
+# payload, when it does answer, must carry the partition the UI renders.
+cov_code=$(curl -s -o /tmp/e2e_cov.json -w '%{http_code}' --max-time 8 \
+           -H "Authorization: Bearer $TOKEN" \
+           "http://127.0.0.1:$PORT/api/discovery/enrichment/coverage")
+cov=$(cat /tmp/e2e_cov.json)
+case "$cov_code" in
+  200) case "$cov" in
+         *'"buckets"'*'"contactable_pct"'*) echo "  ok   coverage payload" ;;
+         *) echo "  FAIL coverage payload: ${cov:0:200}"; fail=1 ;;
+       esac ;;
+  409) echo "  ok   coverage before onboarding (409)" ;;
+  *)   echo "  FAIL coverage status $cov_code: ${cov:0:200}"; fail=1 ;;
+esac
 # 404 is the correct answer for an unknown prospect, and it also proves the
 # literal path is not shadowed by /prospects/{pid}. The route's presence in the
 # schema proves the enrich stage is reachable, not just importable.
@@ -105,6 +120,10 @@ schema=$(curl -s --max-time 8 -H "Authorization: Bearer $TOKEN" \
 case "$schema" in
   *'/api/discovery/prospects/{pid}/find-email'*) echo "  ok   find-email in schema" ;;
   *)                                             echo "  FAIL find-email missing from schema"; fail=1 ;;
+esac
+case "$schema" in
+  *'/api/discovery/enrichment/coverage'*) echo "  ok   coverage in schema" ;;
+  *)                                      echo "  FAIL coverage missing from schema"; fail=1 ;;
 esac
 
 html=$(curl -s --max-time 8 "http://127.0.0.1:$PORT/")
@@ -117,6 +136,12 @@ esac
 case "$html" in
   *'data-view="inbox"'*) echo "  ok   SPA inbox nav entry" ;;
   *)                     echo "  FAIL SPA inbox nav entry"; fail=1 ;;
+esac
+# The research view is where coverage lives; a route nobody renders is still a
+# hidden number.
+case "$html" in
+  *'id="rsCoverage"'*) echo "  ok   SPA coverage block" ;;
+  *)                   echo "  FAIL SPA coverage block"; fail=1 ;;
 esac
 
 if [ "$fail" -ne 0 ]; then
