@@ -25,13 +25,16 @@ mood. Three rules keep that decision honest:
     reading a log that has already rotated.
 
 Nothing here re-enables a domain. A burned domain comes back by a human
-decision, not because a bad week aged out of the trailing window.
+decision, not because a bad week aged out of the trailing window. That decision
+is also where DNS gets checked: `activate()` refuses to enable a domain whose
+SPF, DKIM or DMARC does not resolve (see the activation preflight below).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 
@@ -334,3 +337,396 @@ def record(conn, item: dict) -> dict:
         if decision and pause(conn, domain, decision):
             report["paused"] = domain
     return report
+
+
+# --- activation preflight -------------------------------------------------
+#
+# Pausing a domain is decided by numbers. Enabling one is decided by a human,
+# and that is the only cheap moment to notice that its DNS is broken: once the
+# domain is in the pool, every send through it is a chance to burn the install's
+# reputation on mail receivers were told to distrust.
+#
+# So activation asks three questions and refuses on any doubt:
+#
+#   SPF   is there a v=spf1 record at the domain, and does it include us?
+#   DKIM  is a public key published at <selector>._domainkey.<domain>?
+#   DMARC is there a policy (v=DMARC1 with p=) at _dmarc.<domain>?
+#
+# Two rules shape the code below. A lookup that could not be answered is not a
+# pass - "we could not tell" must never enable a domain, so it reports
+# `unknown` and blocks exactly like a failure. And a failure has to be
+# actionable: it names the record, prints the record text that was found, and
+# says what to publish, because "preflight failed" is the message that sends an
+# operator to guesswork.
+#
+# The resolver is injectable as `resolver(name, rtype) -> (status, answers)`,
+# mirroring `verify._doh`, so tests never touch the network. Nothing here
+# creates records: publishing is the operator's job, and the registrar's API is
+# out of scope.
+
+# Mailgun's US signing selector; Mailgun EU domains publish under `smtp`.
+DKIM_SELECTOR = "mailgun"
+# Which SPF mechanism actually authorizes a provider's sending IPs. An SPF
+# record that exists but omits this is a record that will fail our mail.
+PROVIDER_SPF_INCLUDE = {"mailgun": "include:mailgun.org"}
+_DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def _default_resolver(name: str, rtype: str) -> tuple[int | None, list[str]]:
+    """Reuse verify's DoH client so there is one DNS implementation, not two.
+
+    Imported per call (not bound at module load) so tests and operators can
+    swap `verify._doh` and have it take effect here.
+    """
+    from .verify import _doh
+
+    return _doh(name, rtype)
+
+
+def bare_domain(value) -> str:
+    """The registrable domain in a user-supplied string, lowercased.
+
+    Accepts what an operator actually pastes - an address, a URL, a trailing
+    dot - and never invents a suffix. Validation is `_valid_domain`'s job.
+    """
+    text = str(value or "").strip().lower()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0]
+    if "@" in text:
+        text = text.rsplit("@", 1)[-1]
+    return text.strip().strip(".")
+
+
+def _valid_domain(domain: str) -> bool:
+    return len(domain) <= 253 and bool(_DOMAIN_RE.match(domain))
+
+
+def _clean_txt(data: str) -> str:
+    """One DNS answer -> the record text.
+
+    DoH preserves the zone file's quoting, and RFC 7208 requires a TXT record
+    split across character-strings to be concatenated *without* separators. A
+    DKIM key is long enough to be split, so joining with a space would corrupt
+    the very key we are trying to verify.
+    """
+    text = str(data or "").strip()
+    if '"' in text:
+        chunks = re.findall(r'"([^"]*)"', text)
+        if chunks:
+            return "".join(chunks)
+    return text
+
+
+def _txt(resolver, name: str) -> tuple[bool, list[str]]:
+    """(answered, records). `answered=False` means the lookup itself failed."""
+    try:
+        status, answers = resolver(name, "TXT")
+    except Exception:  # noqa: BLE001 - a broken resolver must not read as a pass
+        log.warning("TXT lookup raised for %s", name, exc_info=True)
+        return False, []
+    if status not in (0, 3):  # 0 = NOERROR, 3 = NXDOMAIN; anything else is unknown
+        return False, []
+    records = [r for r in (_clean_txt(a) for a in (answers or [])) if r]
+    return True, records
+
+
+def _check(record: str, name: str, status: str, detail: str, publish: str,
+           raw: str = "", found: bool = False, **extra) -> dict:
+    """One preflight result. `status` is pass, fail or unknown - never a bool,
+    because "could not resolve" and "resolved to nothing" need different words.
+    """
+    check = {
+        "record": record,
+        "name": name,
+        "type": "TXT",
+        "status": status,
+        "found": found,
+        "raw": raw,
+        "detail": detail,
+        "publish": publish,
+    }
+    check.update(extra)
+    return check
+
+
+def _spf_target(records: list[str], include: str) -> str:
+    """The SPF record this domain should end up with, given what it has now."""
+    existing = next((r for r in records if r.lower().startswith("v=spf1")), "")
+    if not existing:
+        return f"v=spf1 {include} ~all".replace("  ", " ") if include else "v=spf1 ~all"
+    if not include or include.lower() in existing.lower():
+        return existing
+    parts = existing.split()
+    tail = next((p for p in reversed(parts[1:]) if p.lower().endswith("all")), "~all")
+    head = [p for p in parts[1:] if p != tail]
+    return " ".join(["v=spf1", *head, include, tail])
+
+
+def _spf_check(domain: str, provider: str, resolver) -> dict:
+    include = PROVIDER_SPF_INCLUDE.get(provider, "")
+    answered, records = _txt(resolver, domain)
+    publish = f'TXT {domain} = "{_spf_target(records, include)}"'
+    spf = [r for r in records if r.lower().startswith("v=spf1")]
+
+    if not answered:
+        return _check(
+            "spf", domain, "unknown",
+            f"could not resolve TXT at {domain}: the DNS lookup itself failed, so SPF is"
+            " unconfirmed. Fix resolver access and re-run the preflight.",
+            publish,
+        )
+    if not spf:
+        other = f" ({len(records)} other TXT record(s) there, none starting with v=spf1)" if records else ""
+        return _check(
+            "spf", domain, "fail",
+            f"missing SPF TXT record at {domain}{other}: nothing authorizes any server to"
+            " send mail as this domain.",
+            publish,
+        )
+    if len(spf) > 1:
+        return _check(
+            "spf", domain, "fail",
+            f"multiple SPF records at {domain}: {len(spf)} TXT records start with v=spf1"
+            " (" + " | ".join(spf) + "). Receivers treat that as a permanent error"
+            " (RFC 7208); merge them into one record.",
+            publish, raw=" | ".join(spf), found=True,
+        )
+    if include and include.lower() not in spf[0].lower():
+        return _check(
+            "spf", domain, "fail",
+            f"SPF record at {domain} does not authorize {provider}: {spf[0]!r} has no"
+            f" {include}, so mail sent through {provider} fails SPF.",
+            publish, raw=spf[0], found=True,
+        )
+    return _check(
+        "spf", domain, "pass",
+        f"SPF published at {domain} authorizes {include or provider}.",
+        "", raw=spf[0], found=True,
+    )
+
+
+def _dkim_check(domain: str, selector: str, resolver) -> dict:
+    name = f"{selector}._domainkey.{domain}"
+    publish = (
+        f'TXT {name} = "v=DKIM1; k=rsa; p=<public key from the provider>"'
+    )
+    answered, records = _txt(resolver, name)
+    if not answered:
+        return _check(
+            "dkim", name, "unknown",
+            f"could not resolve TXT at {name}: the DNS lookup itself failed, so the DKIM"
+            " key is unconfirmed. Fix resolver access and re-run the preflight.",
+            publish,
+        )
+    keys = [r for r in records if "p=" in r.lower() or r.lower().startswith("v=dkim1")]
+    if not keys:
+        seen = f" Its TXT record(s) do not look like a DKIM key: {' | '.join(records)}" if records else ""
+        return _check(
+            "dkim", name, "fail",
+            f"missing DKIM TXT record for selector '{selector}' at {name}: signatures"
+            f" this domain emits cannot be verified.{seen}",
+            publish
+            + f". Copy the DKIM public key the provider shows for {domain}"
+            " (Mailgun -> Sending -> Domains -> DNS records); it is the public half of"
+            " the key pair the provider holds, so it cannot be generated here.",
+            raw=" | ".join(records), found=bool(records),
+        )
+    key = keys[0]
+    if re.search(r"(?:^|;)\s*p\s*=\s*(?:;|$)", key):
+        return _check(
+            "dkim", name, "fail",
+            f"DKIM key at {name} is revoked: the record's p= tag is empty, which tells"
+            " receivers to ignore signatures made with this selector.",
+            publish + f". Publish the current key from the provider for {domain}.",
+            raw=key, found=True,
+        )
+    return _check(
+        "dkim", name, "pass",
+        f"DKIM key published at {name} (selector '{selector}').",
+        "", raw=key, found=True,
+    )
+
+
+def _dmarc_check(domain: str, resolver) -> dict:
+    name = f"_dmarc.{domain}"
+    publish = f'TXT {name} = "v=DMARC1; p=none; rua=mailto:dmarc@{domain}"'
+    answered, records = _txt(resolver, name)
+    if not answered:
+        return _check(
+            "dmarc", name, "unknown",
+            f"could not resolve TXT at {name}: the DNS lookup itself failed, so the"
+            " DMARC policy is unconfirmed. Fix resolver access and re-run the preflight.",
+            publish,
+        )
+    policies = [r for r in records if r.lower().startswith("v=dmarc1")]
+    if not policies:
+        seen = f" Its TXT record(s) do not start with v=DMARC1: {' | '.join(records)}" if records else ""
+        return _check(
+            "dmarc", name, "fail",
+            f"missing DMARC TXT record at {name}: no policy is published, so receivers"
+            f" have nothing telling them how to treat unauthenticated mail.{seen}",
+            publish, raw=" | ".join(records), found=bool(records),
+        )
+    if len(policies) > 1:
+        return _check(
+            "dmarc", name, "fail",
+            f"multiple DMARC records at {name}: {len(policies)} records start with"
+            " v=DMARC1. Receivers treat more than one as no policy at all (RFC 7489);"
+            " keep one.",
+            publish, raw=" | ".join(policies), found=True,
+        )
+    policy = re.search(r"(?:^|;)\s*p\s*=\s*(none|quarantine|reject)\b", policies[0], re.I)
+    if not policy:
+        return _check(
+            "dmarc", name, "fail",
+            f"DMARC record at {name} has no usable policy: {policies[0]!r} is missing a"
+            " p= tag (none, quarantine or reject), so it enforces nothing.",
+            publish, raw=policies[0], found=True,
+        )
+    return _check(
+        "dmarc", name, "pass",
+        f"DMARC policy published at {name}: p={policy.group(1).lower()}.",
+        "", raw=policies[0], found=True, policy=policy.group(1).lower(),
+    )
+
+
+def preflight(domain: str, selector: str | None = None, provider: str = "mailgun",
+              resolver=None) -> dict:
+    """Check everything activation needs, without touching the database.
+
+    Returns per-record results with the raw record text, an overall `ok`, and a
+    one-line summary. `ok` is True only when all three records pass: unknown
+    lookups fail it too.
+    """
+    domain = bare_domain(domain)
+    if not _valid_domain(domain):
+        raise ValueError(f"not a domain: {domain!r}")
+    provider = (provider or "mailgun").strip().lower()
+    selector = (str(selector or "").strip().lower() or DKIM_SELECTOR)
+    resolve = resolver or _default_resolver
+
+    checks = [
+        _spf_check(domain, provider, resolve),
+        _dkim_check(domain, selector, resolve),
+        _dmarc_check(domain, resolve),
+    ]
+    failed = [c for c in checks if c["status"] != "pass"]
+    ok = not failed
+    if ok:
+        summary = "SPF, DKIM and DMARC all pass"
+    else:
+        summary = f"{len(failed)} of {len(checks)} checks not passing: " + ", ".join(
+            f"{c['record']} ({c['status']})" for c in failed
+        )
+    return {
+        "domain": domain,
+        "provider": provider,
+        "dkim_selector": selector,
+        "ok": ok,
+        "checked_at": utcnow(),
+        "summary": summary,
+        "failures": [c["record"] for c in failed],
+        "checks": checks,
+    }
+
+
+def activate(conn, domain: str, *, actor: str = "", force: bool = False,
+             selector: str | None = None, provider: str | None = None,
+             resolver=None) -> dict:
+    """Enable a sending domain, but only on a passing preflight.
+
+    `force` exists because a real install can hit a provider-side outage at the
+    moment an operator needs to send, and a check that can never be overridden
+    is a check people route around. The override is never anonymous: it needs
+    `actor`, and the forced state, every failing detail and that actor are
+    written to `events` so the exception stays visible in the audit trail.
+
+    Returns `{"activated": False, ...}` for a refused activation - no row is
+    written - and `{"activated": True, ...}` otherwise. The caller commits.
+    """
+    domain = bare_domain(domain)
+    if not _valid_domain(domain):
+        raise ValueError(f"not a domain: {domain!r}")
+    actor = str(actor or "").strip()
+
+    row = conn.execute(
+        "SELECT * FROM sending_domains WHERE lower(domain) = ?", (domain,)
+    ).fetchone()
+    provider = (provider or (row["provider"] if row else "") or "mailgun").strip().lower()
+    report = preflight(domain, selector=selector, provider=provider, resolver=resolver)
+
+    forced = bool(force and not report["ok"])
+    if not report["ok"] and not force:
+        log.warning("refused to activate %s: %s", domain, report["summary"])
+        return {
+            "activated": False,
+            "domain": domain,
+            "reason": "preflight_failed",
+            "detail": report["summary"],
+            "preflight": report,
+        }
+    if forced and not actor:
+        raise ValueError(
+            f"forcing {domain} past a failing preflight requires actor: an override"
+            " nobody signed is indistinguishable from a mistake"
+        )
+
+    at = utcnow()
+    if row:
+        conn.execute(
+            "UPDATE sending_domains SET status = 'enabled', disabled_reason = NULL,"
+            " activated_at = ?, activated_by = ? WHERE id = ?",
+            (at, actor or None, row["id"]),
+        )
+        created = False
+    else:
+        conn.execute(
+            "INSERT INTO sending_domains"
+            " (id, domain, provider, status, weight, daily_cap, activated_at,"
+            "  activated_by, created_at)"
+            " VALUES (?, ?, ?, 'enabled', 1, NULL, ?, ?, ?)",
+            (new_id(), domain, provider, at, actor or None, at),
+        )
+        created = True
+
+    conn.execute(
+        "INSERT INTO events (id, event_key, message_id, type, payload, created_at)"
+        " VALUES (?, NULL, NULL, 'domain_activated', ?, ?)",
+        (
+            new_id(),
+            json.dumps(
+                {
+                    "domain": domain,
+                    "actor": actor,
+                    "forced": forced,
+                    "created": created,
+                    "dkim_selector": report["dkim_selector"],
+                    "summary": report["summary"],
+                    "checks": [
+                        {
+                            "record": c["record"],
+                            "name": c["name"],
+                            "status": c["status"],
+                            "detail": c["detail"],
+                        }
+                        for c in report["checks"]
+                    ],
+                },
+                default=str,
+            )[:4000],
+            at,
+        ),
+    )
+    level = logging.WARNING if forced else logging.INFO
+    log.log(level, "sending domain activated: %s (actor=%s, forced=%s)",
+            domain, actor or "-", forced)
+    return {
+        "activated": True,
+        "domain": domain,
+        "created": created,
+        "forced": forced,
+        "actor": actor,
+        "activated_at": at,
+        "preflight": report,
+    }
