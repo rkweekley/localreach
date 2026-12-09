@@ -164,6 +164,32 @@ def reset_settings_cache() -> None:
     _CACHED = None
 
 
+def _pool_domains() -> set[str] | None:
+    """Domains the sending pool can actually draw from, or None if unknowable.
+
+    Called before `init_db()` has necessarily created the table (startup order),
+    so a fresh volume can look like an empty pool. Returning None keeps the
+    caller strict — only MAILGUN_DOMAIN is allowed — because a pool we cannot
+    read must never be mistaken for a pool that licenses more senders.
+    """
+    from .db import connect  # local: db imports config
+
+    try:
+        conn = connect()
+        try:
+            return {
+                (r[0] or "").strip().lower()
+                for r in conn.execute(
+                    "SELECT domain FROM sending_domains WHERE lower(status) = 'enabled'"
+                )
+                if (r[0] or "").strip()
+            }
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - schema not applied yet / disk busy
+        return None
+
+
 def validate(s: Settings) -> list[str]:
     """Return fatal problems. Called at startup in production only."""
     problems: list[str] = []
@@ -190,10 +216,16 @@ def validate(s: Settings) -> list[str]:
             problems.append("MAILGUN_SENDER is empty but DRY_RUN=0")
         if s.mailgun_sender and s.mailgun_domain:
             dom = s.mailgun_sender.rsplit("@", 1)[-1].lower()
-            if dom != s.mailgun_domain.lower():
+            # A pooled domain is authenticated too: the refusal is about sending
+            # from a domain Mailgun has not verified, not about the pool. If the
+            # pool cannot be read (startup order, no table yet) `allowed` is just
+            # MAILGUN_DOMAIN — the original, strict check. An unreadable pool must
+            # never widen the set of domains we are willing to send from.
+            allowed = {s.mailgun_domain.lower()} | (_pool_domains() or set())
+            if dom not in allowed:
                 problems.append(
                     f"MAILGUN_SENDER domain ({dom}) is not the authenticated Mailgun "
-                    f"domain ({s.mailgun_domain}) — Mailgun will reject the send"
+                    f"domain ({', '.join(sorted(allowed))}) — Mailgun will reject the send"
                 )
         if not s.mailgun_signing_key:
             problems.append(

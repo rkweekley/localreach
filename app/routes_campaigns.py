@@ -313,6 +313,14 @@ def tick(workspace_id: str, limit: int = 25) -> dict:
                 reply_to = (
                     (en["seq_reply_to"] or "").strip() if "seq_reply_to" in en.keys() else ""
                 ) or _client_reply_to(conn, client["id"]) or reply_to
+            # Choose the sending domain before compliance, not inside mailer.send:
+            # the daily cap is counted per from-address, so counting the message
+            # against a domain it will not leave on would let the cap be bypassed
+            # by a pool. The id is the message row's own id, so a retry of this
+            # exact send lands on the same domain.
+            mid = new_id()
+            route = mailer.choose_domain(mid, sender=from_email)
+            from_email = route["from_email"] or from_email
             verdict = compliance.check_send(
                 workspace_id, contact["email"], contact["email_status"], from_email, ws["daily_send_cap"]
             )
@@ -390,16 +398,17 @@ def tick(workspace_id: str, limit: int = 25) -> dict:
                 from_email, from_name, contact["email"], subject, body,
                 reply_to=reply_to,
                 headers=mailer.build_unsub_headers(unsub_url),
+                message_id=mid,
             )
 
-            mid = new_id()
             conn.execute(
                 """INSERT INTO messages (id,workspace_id,enrollment_id,contact_id,business_id,direction,
                    step_order,from_email,to_email,subject,body,provider_id,provider_status,snippet_text,
-                   thread_key,sent_at,created_at)
-                   VALUES (?,?,?,?,?,'outbound',?,?,?,?,?,?,?,?,?,?,?)""",
+                   sending_domain,sending_note,thread_key,sent_at,created_at)
+                   VALUES (?,?,?,?,?,'outbound',?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (mid, workspace_id, en["id"], contact["id"], biz["id"], step["step_order"], from_email,
                  contact["email"], subject, body, sent["provider_id"], sent["status"], snippet_text,
+                 sent.get("domain") or route["domain"], route["note"],
                  f"c:{contact['id']}", utcnow(), utcnow()),
             )
             if not sent["ok"]:
@@ -430,6 +439,7 @@ def tick(workspace_id: str, limit: int = 25) -> dict:
                                 # going back to the database after the fact.
                                 "from": f"{from_name} <{from_email}>",
                                 "reply_to": reply_to, "as_client": bool(client),
+                                "domain": sent.get("domain") or route["domain"],
                                 "next_send_at": next_at})
             conn.commit()
         return {"processed": len(results), "results": results}

@@ -162,12 +162,39 @@ CREATE TABLE IF NOT EXISTS messages (
   thread_key    TEXT,                  -- normalized subject/refs for threading
   intent        TEXT,                  -- interested | not_interested | wrong_person | ooo | unsubscribe | question | unknown
   snippet_text  TEXT,                  -- the AI snippet actually used
+  -- Which Mailgun domain carried this message, and what the pool had to say
+  -- about it (skipped domains and why). Without this, "which domain burned and
+  -- on which leads" is unanswerable after the fact.
+  sending_domain TEXT,
+  sending_note  TEXT,
   sent_at       TEXT,
   received_at   TEXT,
   created_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_msg_thread ON messages (thread_key);
 CREATE INDEX IF NOT EXISTS idx_msg_contact ON messages (contact_id, created_at);
+
+-- ============ sending pool ============
+-- One Mailgun domain is one reputation: a spam wave, a complaint spike or a
+-- blocklisting on the single configured domain stops every campaign at once.
+-- A pool splits outbound traffic across domains that are all authenticated in
+-- Mailgun, so one bad domain can be disabled while the funnel keeps sending.
+-- Rows are global, not per workspace: the domain belongs to the sender.
+CREATE TABLE IF NOT EXISTS sending_domains (
+  id              TEXT PRIMARY KEY,
+  domain          TEXT NOT NULL UNIQUE,  -- bare domain, e.g. mail.acme.com
+  provider        TEXT NOT NULL DEFAULT 'mailgun',  -- only mailgun is wired today
+  status          TEXT NOT NULL DEFAULT 'enabled',  -- enabled | paused | disabled
+  weight          INTEGER NOT NULL DEFAULT 1 CHECK (weight >= 0),
+  daily_cap       INTEGER,               -- per-domain ceiling; NULL = no ceiling.
+                                         -- Recorded, not yet enforced: mailer avoids
+                                         -- disabled domains, it does not count today's
+                                         -- volume per domain. Enforcing it needs a
+                                         -- counter the sender owns, not a second query
+                                         -- per message (see issue #8 notes).
+  disabled_reason TEXT,                  -- required reading when status != enabled
+  created_at      TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS events (
   id            TEXT PRIMARY KEY,
