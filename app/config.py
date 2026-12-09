@@ -46,6 +46,36 @@ def _csv(name: str) -> tuple[str, ...]:
     return tuple(seen)
 
 
+# Warm-up curve for a new sending domain: day 1..30 of its life, per day.
+# A fresh domain that sends its full ceiling on day one is a burned domain, so
+# the ramp starts small and grows step by step. Day 31 onward the domain is
+# matured and only its configured `sending_domains.daily_cap` applies. Tune it
+# with SEND_RAMP=5,10,15,... (see app/sending.py); a malformed value falls back
+# to this table, because a bad knob must never make a domain look warmer.
+DEFAULT_SEND_RAMP: tuple[int, ...] = (
+    5, 10, 15, 20, 25,
+    30, 35, 40, 45, 50,
+    60, 70, 80, 90, 100,
+    110, 120, 130, 140, 150,
+    160, 170, 180, 190, 200,
+    210, 220, 230, 240, 250,
+)
+
+
+def _ramp(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
+    """Per-day ramp table from a comma-separated env var; junk means default."""
+    raw = _s(name)
+    if not raw:
+        return default
+    try:
+        table = tuple(int(part) for part in raw.split(",") if part.strip())
+    except ValueError:
+        return default
+    if not table or any(value <= 0 for value in table):
+        return default
+    return table
+
+
 @dataclass(frozen=True)
 class Settings:
     env: str = "development"
@@ -67,6 +97,9 @@ class Settings:
     unsub_secret: str = ""
     allow_role_addresses: bool = False
     send_tz: str = "America/New_York"
+    # Per-domain warm-up curve, day 1..30 of a sending domain's life. Enforced
+    # by app/sending.py; see DEFAULT_SEND_RAMP for the default curve.
+    send_ramp: tuple[int, ...] = DEFAULT_SEND_RAMP
     # storage
     db_path: str = "localreach.db"
     outbox_dir: str = "./outbox"
@@ -125,6 +158,7 @@ def load() -> Settings:
         unsub_secret=unsub,
         allow_role_addresses=_b("ALLOW_ROLE_ADDRESSES"),
         send_tz=_s("SEND_TZ", "America/New_York"),
+        send_ramp=_ramp("SEND_RAMP", DEFAULT_SEND_RAMP),
         db_path=_s("LOCALREACH_DB", str(Path(__file__).resolve().parent.parent / "localreach.db")),
         outbox_dir=_s("OUTBOX_DIR", "./outbox"),
         ai_base_url=_s("AI_BASE_URL"),

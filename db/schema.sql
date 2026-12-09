@@ -186,12 +186,13 @@ CREATE TABLE IF NOT EXISTS sending_domains (
   provider        TEXT NOT NULL DEFAULT 'mailgun',  -- only mailgun is wired today
   status          TEXT NOT NULL DEFAULT 'enabled',  -- enabled | paused | disabled
   weight          INTEGER NOT NULL DEFAULT 1 CHECK (weight >= 0),
-  daily_cap       INTEGER,               -- per-domain ceiling; NULL = no ceiling.
-                                         -- Recorded, not yet enforced: mailer avoids
-                                         -- disabled domains, it does not count today's
-                                         -- volume per domain. Enforcing it needs a
-                                         -- counter the sender owns, not a second query
-                                         -- per message (see issue #8 notes).
+  daily_cap       INTEGER,               -- operator ceiling; NULL = no ceiling.
+                                         -- Enforced per domain by
+                                         -- app/compliance.py::check_send via
+                                         -- app/sending.py: the effective cap
+                                         -- for today is min(daily_cap, the
+                                         -- warm-up allowance for the domain's
+                                         -- age), counted from outbound messages.
   disabled_reason TEXT,                  -- required reading when status != enabled
   created_at      TEXT NOT NULL
 );
