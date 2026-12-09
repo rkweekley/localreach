@@ -364,3 +364,173 @@ CREATE TABLE IF NOT EXISTS workspace_businesses (
   PRIMARY KEY (workspace_id, business_id)
 );
 CREATE INDEX IF NOT EXISTS idx_wbusiness_biz ON workspace_businesses (business_id);
+
+-- ---------------------------------------------------------------------------
+-- REACH market intelligence (2026-12)
+-- ---------------------------------------------------------------------------
+
+-- What a client business actually sells, as structured, correctable data.
+--
+-- `ai_profiles` is the voice/tone corpus and stays untouched. This table is the
+-- answer to "what does this company do and who should it be selling to", and it
+-- is editable on purpose: the operator corrects the AI once, and every campaign
+-- built afterwards inherits the correction instead of re-guessing.
+CREATE TABLE IF NOT EXISTS business_profiles (
+  id              TEXT PRIMARY KEY,
+  workspace_id    TEXT NOT NULL REFERENCES workspaces(id),
+  business_id     TEXT NOT NULL REFERENCES businesses(id),
+  version         INTEGER NOT NULL DEFAULT 1,
+  status          TEXT NOT NULL DEFAULT 'draft',      -- draft | approved | stale
+  description     TEXT,
+  services        TEXT,   -- json [{name, detail, evidence_url, confidence}]
+  target_markets  TEXT,   -- json [{name, why}]
+  icp             TEXT,   -- json {industries[], employee_min, employee_max, titles[], keywords[], exclusions[]}
+  pain_points     TEXT,   -- json [str]
+  differentiators TEXT,   -- json [str]
+  geo             TEXT,   -- json {label, lat, lng, radius_mi, states[]}
+  prospect_categories TEXT, -- json [{key, label, weight, why, source}]
+  exclusions      TEXT,   -- json {industries[], domains[], names[]}
+  source_domain   TEXT,
+  generated_by    TEXT,   -- research | agent | manual
+  generated_at    TEXT,
+  updated_at      TEXT NOT NULL,
+  approved_at     TEXT,
+  UNIQUE (workspace_id, business_id)
+);
+CREATE INDEX IF NOT EXISTS idx_bprofile_ws ON business_profiles (workspace_id, status);
+
+-- A saved search. Not a `sequences` row: a campaign is discovery, a sequence is
+-- sending, and conflating them is how "pause" starts meaning two things.
+CREATE TABLE IF NOT EXISTS campaigns (
+  id                 TEXT PRIMARY KEY,
+  workspace_id       TEXT NOT NULL REFERENCES workspaces(id),
+  client_business_id TEXT NOT NULL REFERENCES businesses(id),
+  name               TEXT NOT NULL,
+  status             TEXT NOT NULL DEFAULT 'draft',   -- draft|running|paused|done|error
+  services           TEXT,   -- json [str] the services being promoted
+  industries         TEXT,   -- json [category keys]
+  radius_mi          REAL,
+  scope              TEXT,   -- json {kind, value, states[], polygon[], label}
+  exclusions         TEXT,   -- json {business_ids[], domains[], names[], industries[]}
+  min_score          INTEGER NOT NULL DEFAULT 60,
+  max_prospects      INTEGER NOT NULL DEFAULT 50,
+  search_depth       TEXT NOT NULL DEFAULT 'standard', -- quick|standard|deep
+  providers          TEXT,   -- json [osm|places]
+  progress           TEXT,   -- json {stage, note, pct, found, scored, kept, at}
+  cursor             TEXT,   -- json {state_index} for nationwide continuation
+  last_run_at        TEXT,
+  last_run_id        TEXT,
+  refresh_of         TEXT REFERENCES campaigns(id),
+  created_by         TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_ws ON campaigns (workspace_id, status);
+CREATE INDEX IF NOT EXISTS idx_campaign_client ON campaigns (client_business_id, created_at);
+
+-- One row per execution. A campaign that "found nothing" is only diagnosable if
+-- the run that found nothing kept its stats and the reason it stopped.
+CREATE TABLE IF NOT EXISTS campaign_runs (
+  id           TEXT PRIMARY KEY,
+  campaign_id  TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  status       TEXT NOT NULL,          -- running | done | error | partial
+  started_at   TEXT NOT NULL,
+  finished_at  TEXT,
+  providers    TEXT,   -- json {osm: {ok, count, ms, error}, places: {...}}
+  stats        TEXT,   -- json {raw, deduped, filtered, scored, kept, signals}
+  limitations  TEXT,   -- json [str] coverage/provider limits, shown verbatim
+  error        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_crun_campaign ON campaign_runs (campaign_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_crun_ws ON campaign_runs (workspace_id, started_at);
+
+-- A prospect as it belongs to one campaign. Kept separate from `client_leads`
+-- because a campaign can hold a scored, rejected prospect that must never
+-- appear in the pipeline, and because two campaigns may score the same company
+-- differently.
+CREATE TABLE IF NOT EXISTS campaign_prospects (
+  id            TEXT PRIMARY KEY,
+  campaign_id   TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+  workspace_id  TEXT NOT NULL REFERENCES workspaces(id),
+  business_id   TEXT NOT NULL REFERENCES businesses(id),
+  category      TEXT,               -- resolved taxonomy key
+  source        TEXT,               -- osm | places | manual
+  distance_mi   REAL,
+  score         INTEGER,
+  classification TEXT,              -- excellent|high|qualified|possible|low
+  confidence    TEXT,               -- high|medium|low
+  breakdown     TEXT,               -- json {component: {points, max, reason, basis}}
+  signal_count  INTEGER NOT NULL DEFAULT 0,
+  status        TEXT NOT NULL DEFAULT 'new',  -- new|qualified|rejected|promoted
+  client_lead_id TEXT REFERENCES client_leads(id),
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  UNIQUE (campaign_id, business_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cprospect_campaign ON campaign_prospects (campaign_id, score DESC);
+CREATE INDEX IF NOT EXISTS idx_cprospect_ws ON campaign_prospects (workspace_id, status);
+CREATE INDEX IF NOT EXISTS idx_cprospect_score ON campaign_prospects (score DESC);
+
+-- Evidence. A row here is the only thing allowed to move a score's signal
+-- component, and it cannot exist without a URL and a verbatim quote.
+CREATE TABLE IF NOT EXISTS lead_signals (
+  id                 TEXT PRIMARY KEY,
+  workspace_id       TEXT NOT NULL REFERENCES workspaces(id),
+  client_business_id TEXT REFERENCES businesses(id),
+  business_id        TEXT NOT NULL REFERENCES businesses(id),
+  campaign_id        TEXT REFERENCES campaigns(id) ON DELETE CASCADE,
+  kind               TEXT NOT NULL,   -- site_gap|hiring|multi_location|expansion|review_volume|category_match|job_posting
+  title              TEXT NOT NULL,
+  detail             TEXT,
+  evidence           TEXT NOT NULL,   -- verbatim quote or audit finding code
+  source_url         TEXT NOT NULL,
+  origin             TEXT NOT NULL,   -- fact | indicator | assessment
+  confidence         TEXT NOT NULL DEFAULT 'medium',
+  weight             REAL NOT NULL DEFAULT 1.0,
+  observed_at        TEXT NOT NULL,
+  created_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_signal_business ON lead_signals (business_id, observed_at);
+CREATE INDEX IF NOT EXISTS idx_signal_campaign ON lead_signals (campaign_id, kind);
+CREATE INDEX IF NOT EXISTS idx_signal_ws ON lead_signals (workspace_id, created_at);
+
+-- CRM timeline. One table for notes, calls, emails, meetings and stage moves so
+-- a prospect's history is a single ordered read instead of a union of five.
+CREATE TABLE IF NOT EXISTS activities (
+  id            TEXT PRIMARY KEY,
+  workspace_id  TEXT NOT NULL REFERENCES workspaces(id),
+  business_id   TEXT NOT NULL REFERENCES businesses(id),
+  client_business_id TEXT REFERENCES businesses(id),
+  kind          TEXT NOT NULL,   -- note | call | email | meeting | status | task
+  body          TEXT,
+  author        TEXT,            -- operator label, or 'hermes-agent'
+  occurred_at   TEXT NOT NULL,
+  created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activity_business ON activities (business_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_ws ON activities (workspace_id, occurred_at DESC);
+
+-- Geocoding is rate-limited and paid-for by politeness. Cache every answer.
+CREATE TABLE IF NOT EXISTS geo_cache (
+  key        TEXT PRIMARY KEY,          -- provider:normalised query
+  kind       TEXT NOT NULL,             -- geocode | ip | ipinfo
+  label      TEXT,
+  lat        REAL,
+  lng        REAL,
+  raw        TEXT,
+  provider   TEXT,
+  fetched_at TEXT NOT NULL
+);
+
+-- Usage metering per tenant. Research costs real money per call, so a plan that
+-- says "100 discoveries" must be enforceable from an audit trail.
+CREATE TABLE IF NOT EXISTS usage_events (
+  id           TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  kind         TEXT NOT NULL,           -- discovery | enrichment | email | geocode
+  qty          INTEGER NOT NULL DEFAULT 1,
+  meta         TEXT,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_ws ON usage_events (workspace_id, kind, created_at);

@@ -65,6 +65,15 @@ class Settings:
     worker_interval_s: int = 60
     log_level: str = "INFO"
     generated_dev_secret: bool = field(default=False)
+    # discovery providers. Every one of these is optional: Reach boots and runs
+    # with a provider disabled and says so on the run record, rather than
+    # pretending a source it cannot reach returned nothing.
+    google_places_api_key: str = ""
+    osm_overpass_url: str = "https://overpass-api.de/api/interpreter"
+    discovery_user_agent: str = "Reach/1.2 (prospect research; contact: ops@cyberalsolutions.com)"
+    discovery_contact_email: str = "ops@cyberalsolutions.com"
+    search_api_key: str = ""          # Brave Search API, used for buying-signal evidence
+    max_discovery_queries: int = 24   # hard ceiling per campaign run, so one run cannot burn a provider budget
 
     @property
     def production(self) -> bool:
@@ -107,6 +116,12 @@ def load() -> Settings:
         worker_interval_s=_i("WORKER_INTERVAL_S", 60),
         log_level=_s("LOG_LEVEL", "INFO").upper(),
         generated_dev_secret=generated,
+        google_places_api_key=_s("GOOGLE_PLACES_API_KEY"),
+        osm_overpass_url=_s("OSM_OVERPASS_URL", "https://overpass-api.de/api/interpreter"),
+        discovery_user_agent=_s("DISCOVERY_USER_AGENT", "Reach/1.2 (prospect research; contact: ops@cyberalsolutions.com)"),
+        discovery_contact_email=_s("DISCOVERY_CONTACT_EMAIL", "ops@cyberalsolutions.com"),
+        search_api_key=_s("SEARCH_API_KEY"),
+        max_discovery_queries=_i("MAX_DISCOVERY_QUERIES", 24),
     )
 
 

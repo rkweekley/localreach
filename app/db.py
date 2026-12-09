@@ -119,6 +119,24 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     # write point. Kept separate from evidence_note on purpose: provenance is
     # about facts and a domain, voice is about how the copy lands.
     ("research_leads", "voice_note", "TEXT"),
+    # --- REACH market intelligence (2026-12) ---------------------------------
+    # Pipeline fields on the lead itself. `status` already carries the stage, so
+    # these are the things a stage cannot express: who owns it, what it is worth,
+    # when we promised to follow up, and how to group it.
+    ("client_leads", "owner", "TEXT"),
+    ("client_leads", "tags", "TEXT"),
+    ("client_leads", "value_cents", "INTEGER"),
+    ("client_leads", "follow_up_at", "TEXT"),
+    ("client_leads", "last_activity_at", "TEXT"),
+    ("client_leads", "campaign_id", "TEXT"),
+    # The research queue serves two jobs now: research a client's own site, and
+    # enrich one discovered prospect with decision-maker + draft. The kind keeps
+    # the two prompts from being confused, which is how a client profile gets
+    # overwritten by a prospect's homepage.
+    ("research_queue", "kind", "TEXT"),
+    ("research_queue", "campaign_id", "TEXT"),
+    ("research_queue", "business_id", "TEXT"),
+    ("research_queue", "payload", "TEXT"),
 ]
 
 
