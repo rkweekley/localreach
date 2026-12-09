@@ -81,6 +81,17 @@ case "$body" in
   *)           echo "  FAIL scope-options payload: ${body:0:160}"; fail=1 ;;
 esac
 
+# 404 is the correct answer for an unknown prospect, and it also proves the
+# literal path is not shadowed by /prospects/{pid}. The route's presence in the
+# schema proves the enrich stage is reachable, not just importable.
+check /api/discovery/prospects/no-such-prospect/find-email 404 "find-email stage"
+schema=$(curl -s --max-time 8 -H "Authorization: Bearer $TOKEN" \
+         "http://127.0.0.1:$PORT/openapi.json")
+case "$schema" in
+  *'/api/discovery/prospects/{pid}/find-email'*) echo "  ok   find-email in schema" ;;
+  *)                                             echo "  FAIL find-email missing from schema"; fail=1 ;;
+esac
+
 html=$(curl -s --max-time 8 "http://127.0.0.1:$PORT/")
 case "$html" in
   *'data-view="overview"'*) echo "  ok   SPA shell" ;;
