@@ -65,6 +65,15 @@ CREATE TABLE IF NOT EXISTS contacts (
   email_status  TEXT DEFAULT 'unverified', -- verified | risky | invalid | unverified | guessed
   email_source  TEXT,                  -- website | hunter | apollo | manual
   verified_at   TEXT,
+  -- Provenance ledger (LR-01). Every contact says how it was produced, so
+  -- "found on their site / pattern-guessed / imported from a CSV" is a stored
+  -- fact instead of a memory. `source` is NOT NULL with a constant default:
+  -- a row written without evidence records 'unknown' rather than NULL or an
+  -- invented provider name. Keep the default when adding insert paths.
+  source        TEXT NOT NULL DEFAULT 'unknown', -- website | import | csv | manual | guessed | unknown
+  source_url    TEXT,                  -- the page that printed the address, when there was one
+  confidence    INTEGER CHECK (confidence IS NULL OR (confidence BETWEEN 0 AND 100)),
+  verify_status TEXT NOT NULL DEFAULT 'unverified', -- verified | risky | invalid | unverified
   linkedin      TEXT,
   is_primary    INTEGER DEFAULT 0,
   created_at    TEXT NOT NULL
