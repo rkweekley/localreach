@@ -176,6 +176,16 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     # timestamp is set the first time the operator opens the message and is
     # never rewritten, so the badge keeps counting replies nobody has looked at.
     ("messages", "read_at", "TEXT"),
+    # --- enrichment memory (LR-05) ------------------------------------------
+    # The backfill exists because thousands of prospects were discovered before
+    # the email and phone extractors did. To be safe to re-run it has to know
+    # three things the schema could not answer before: whether we have already
+    # looked (attempted), whether that look produced anything (enriched), and
+    # what it saw (note) - so a site that came back empty is not crawled again
+    # every night, and a site that failed is not mistaken for one with nothing.
+    ("businesses", "enrich_attempted_at", "TEXT"),
+    ("businesses", "enriched_at", "TEXT"),
+    ("businesses", "enrich_note", "TEXT"),
 ]
 
 
