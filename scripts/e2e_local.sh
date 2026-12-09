@@ -68,6 +68,7 @@ check() { # path expected-codes label
 
 check /health                       200           "health"
 check /api/discovery/scope-options  200           "discovery scope-options"
+check /api/discovery/enrichment/providers 200     "enrichment providers"
 # 422 = route is mounted and validating (needs workspace_id). 409 = no workspace
 # yet. Both prove wiring; only 404 means the router is missing.
 check /api/overview                 200,409,422   "overview"
@@ -79,6 +80,19 @@ body=$(curl -s --max-time 8 -H "Authorization: Bearer $TOKEN" \
 case "$body" in
   *'"radii"'*) echo "  ok   scope-options payload" ;;
   *)           echo "  FAIL scope-options payload: ${body:0:160}"; fail=1 ;;
+esac
+
+# The default install must ship one keyless provider and zero paid ones, and
+# must say so in the payload rather than leaving the caller to guess.
+body=$(curl -s --max-time 8 -H "Authorization: Bearer $TOKEN" \
+       "http://127.0.0.1:$PORT/api/discovery/enrichment/providers")
+case "$body" in
+  *'"name":"website"'*)  ;;
+  *) echo "  FAIL enrichment payload missing website provider: ${body:0:160}"; fail=1 ;;
+esac
+case "$body" in
+  *'"unavailable":[]'*) echo "  ok   enrichment payload (keyless only)" ;;
+  *)                    echo "  FAIL enrichment payload: ${body:0:160}"; fail=1 ;;
 esac
 
 # 404 is the correct answer for an unknown prospect, and it also proves the

@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 
 from .db import connect, new_id, utcnow
 from . import db, enrich, geo, pipeline, taxonomy
-from .sources import registry as sources_registry
+from .sources import enrich_registry, registry as sources_registry
 
 router = APIRouter(prefix="/api/discovery", tags=["discovery"])
 
@@ -205,6 +205,19 @@ def scope_preview(body: ScopeIn):
         "ok": bool(scope.get("centers")),
         "scope": scope,
     }
+
+
+# --------------------------------------------------------------------------- #
+# enrichment providers
+# --------------------------------------------------------------------------- #
+@router.get("/enrichment/providers")
+def enrichment_providers():
+    """Report every enrichment provider's status verbatim - before any is billed.
+
+    Discovery has had this guarantee since LR-01; enrichment had none, so an
+    operator could not tell "no email found" from "the email finder is off".
+    """
+    return enrich_registry.coverage()
 
 
 # --------------------------------------------------------------------------- #
@@ -656,7 +669,20 @@ def find_prospect_email(pid: str):
     if not biz:
         raise HTTPException(404, "prospect not found")
     website = (biz.get("website") or "").strip() or (biz.get("domain") or "").strip()
-    result = enrich.find_email_on_site(website)
+    found, report = enrich_registry.run(
+        enrich_registry.EnrichContext(website=website, kinds=("email",))
+    )
+    result = {
+        "emails": found.emails,
+        "reason": found.reason,
+        "site_url": found.site_url,
+        "detail": found.detail,
+        # Which providers actually ran, and which were off. Without this an
+        # empty `emails` list cannot be told apart from a provider that was
+        # never asked.
+        "providers": report["providers"],
+        "skipped": report["skipped"],
+    }
     result["business"] = biz.get("name") or ""
     return result
 

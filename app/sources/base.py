@@ -135,6 +135,81 @@ class Source:
         raise NotImplementedError
 
 
+# --------------------------------------------------------------------------- #
+# enrichment
+#
+# The enrichment side needs the same guarantee as discovery: an operator must
+# be able to tell "this provider is off" from "this provider looked and found
+# nothing". Same shape, one difference - an enrichment pass can be partially
+# successful, so the widest result wins instead of the first one.
+# --------------------------------------------------------------------------- #
+class EnrichmentUnavailable(RuntimeError):
+    """Provider cannot enrich right now (disabled, unconfigured, refusing)."""
+
+
+@dataclass
+class EnrichContext:
+    """One business to enrich. `fetch` is injectable so tests run offline."""
+
+    website: str
+    kinds: tuple[str, ...] = ("email", "phone")
+    fetch: Callable[[str], object] | None = None
+
+    def wants(self, kind: str) -> bool:
+        return kind in self.kinds
+
+
+@dataclass
+class EnrichResult:
+    emails: list[dict] = field(default_factory=list)
+    phones: list[dict] = field(default_factory=list)
+    owner: dict = field(default_factory=dict)
+    site_url: str = ""
+    reason: str = "not_found"          # found | not_found
+    detail: str = ""
+    requests: int = 0
+    limitations: list[str] = field(default_factory=list)
+
+    @property
+    def found(self) -> bool:
+        return bool(self.emails or self.phones or self.owner)
+
+
+class EnrichProvider:
+    """Base class. Mirrors `Source`: opt-in, explicit configuration, and an
+    unavailable provider reports why instead of returning an empty result."""
+
+    name = "provider"
+    label = "Provider"
+    keyless = False
+    default_enabled = False
+
+    def opted_in(self) -> bool:
+        return self.name in get_settings().enrichment_providers
+
+    def enabled(self) -> bool:
+        return bool(self.default_enabled or self.opted_in())
+
+    def configured(self) -> bool:
+        return True
+
+    def why_unavailable(self) -> str:
+        return f"{self.label} is not configured"
+
+    def unavailable_reason(self) -> str:
+        if not self.enabled():
+            return "not_enabled"
+        if not self.configured():
+            return self.why_unavailable()
+        return ""
+
+    def available(self) -> bool:
+        return not self.unavailable_reason()
+
+    def enrich(self, ctx: EnrichContext) -> EnrichResult:
+        raise NotImplementedError
+
+
 def clean_name(name: str) -> str:
     return re.sub(r"\s+", " ", (name or "")).strip(" ,;-")
 

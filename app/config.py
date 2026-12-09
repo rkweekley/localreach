@@ -33,6 +33,19 @@ def _i(name: str, default: int) -> int:
         return default
 
 
+def _csv(name: str) -> tuple[str, ...]:
+    """Comma-separated names, lowercased and deduped. Empty means "none"."""
+    raw = _s(name)
+    if not raw:
+        return ()
+    seen: dict[str, None] = {}
+    for part in raw.split(","):
+        key = part.strip().lower()
+        if key:
+            seen[key] = None
+    return tuple(seen)
+
+
 @dataclass(frozen=True)
 class Settings:
     env: str = "development"
@@ -74,6 +87,11 @@ class Settings:
     discovery_contact_email: str = "ops@cyberalsolutions.com"
     search_api_key: str = ""          # Brave Search API, used for buying-signal evidence
     max_discovery_queries: int = 24   # hard ceiling per campaign run, so one run cannot burn a provider budget
+    # enrichment providers. Same rule as discovery: nothing paid is on until an
+    # operator names it in ENRICHMENT_PROVIDERS. The built-in website extractor
+    # is keyless and defaults on; everything else defaults off and says
+    # `not_enabled` rather than reporting an empty result.
+    enrichment_providers: tuple[str, ...] = ()
 
     @property
     def production(self) -> bool:
@@ -122,6 +140,7 @@ def load() -> Settings:
         discovery_contact_email=_s("DISCOVERY_CONTACT_EMAIL", "ops@cyberalsolutions.com"),
         search_api_key=_s("SEARCH_API_KEY"),
         max_discovery_queries=_i("MAX_DISCOVERY_QUERIES", 24),
+        enrichment_providers=_csv("ENRICHMENT_PROVIDERS"),
     )
 
 
