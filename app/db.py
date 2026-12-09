@@ -166,6 +166,12 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     # which leads went through it and which were skipped away from it.
     ("messages", "sending_domain", "TEXT"),
     ("messages", "sending_note", "TEXT"),
+    # --- inbox read state (LR-11) -------------------------------------------
+    # "Unread" cannot be derived from anything already stored: a reply that has
+    # been classified looks identical to one a human has already read. The
+    # timestamp is set the first time the operator opens the message and is
+    # never rewritten, so the badge keeps counting replies nobody has looked at.
+    ("messages", "read_at", "TEXT"),
 ]
 
 

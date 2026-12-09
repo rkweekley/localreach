@@ -73,6 +73,7 @@ check /api/discovery/enrichment/providers 200     "enrichment providers"
 # yet. Both prove wiring; only 404 means the router is missing.
 check /api/overview                 200,409,422   "overview"
 check /api/messages                 200,409,422   "messages"
+check /api/inbox                    200,409,422   "inbox"
 check /api/tasks                    200,409,422   "tasks"
 
 body=$(curl -s --max-time 8 -H "Authorization: Bearer $TOKEN" \
@@ -110,6 +111,12 @@ html=$(curl -s --max-time 8 "http://127.0.0.1:$PORT/")
 case "$html" in
   *'data-view="overview"'*) echo "  ok   SPA shell" ;;
   *)                        echo "  FAIL SPA shell"; fail=1 ;;
+esac
+# The inbox is a nav destination, not just a route: if the button is missing the
+# view exists but no human can reach it.
+case "$html" in
+  *'data-view="inbox"'*) echo "  ok   SPA inbox nav entry" ;;
+  *)                     echo "  FAIL SPA inbox nav entry"; fail=1 ;;
 esac
 
 if [ "$fail" -ne 0 ]; then

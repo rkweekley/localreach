@@ -8,7 +8,8 @@ monitoring and deploy checks assert against.
 
 The views here are read-only on purpose: every mutation still goes through the
 existing `/api/*` routes, so the dashboard cannot become a second, divergent
-write path.
+write path. The one write that lives here is inbox read state: "this human
+opened this reply" is UI state, not domain data, and it has no other owner.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse
 
 from .config import get_settings
-from .db import connect, rows
+from .db import connect, rows, utcnow
 
 _INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 
@@ -378,5 +379,159 @@ def get_message(message_id: str) -> dict:
         if not m:
             raise HTTPException(404, "message not found")
         return dict(m)
+    finally:
+        conn.close()
+
+
+# A reply with no intent is not "unknown intent" - it is a message the classifier
+# has not touched. Grouping it under 'unclassified' keeps that difference visible
+# in the filter bar instead of silently folding it into the classifier's output.
+_INTENT_KEY = "COALESCE(NULLIF(m.intent, ''), 'unclassified')"
+
+
+@router.get("/inbox")
+def inbox(workspace_id: str, intent: str | None = None, unread: bool = False,
+          limit: int = 100) -> dict:
+    """Replies, newest first, with the counts the filter bar needs.
+
+    The Outbox can technically filter `direction=inbound`, but a reply is not a
+    sent message: it has a different clock (when it arrived, not when we made it),
+    a classification, and a read state. Folding those into the outbox would mean
+    every consumer of a sent-message list also has to remember to exclude
+    replies. This view is scoped to inbound for that reason, and it returns its
+    own facet counts so the chips and the unread badge always agree with the
+    list even when `limit` truncates it.
+    """
+    limit = max(1, min(limit, 200))
+    conn = connect()
+    try:
+        facets = rows(conn.execute(
+            f"""SELECT {_INTENT_KEY} AS intent, COUNT(*) AS n,
+                       SUM(CASE WHEN m.read_at IS NULL THEN 1 ELSE 0 END) AS unread
+                FROM messages m
+                WHERE m.workspace_id = ? AND m.direction = 'inbound'
+                GROUP BY 1 ORDER BY n DESC, intent""",
+            (workspace_id,),
+        ))
+        where = ["m.workspace_id = ?", "m.direction = 'inbound'"]
+        args: list = [workspace_id]
+        if intent:
+            where.append(f"{_INTENT_KEY} = ?")
+            args.append(intent)
+        if unread:
+            where.append("m.read_at IS NULL")
+        data = rows(conn.execute(
+            f"""SELECT m.id, m.subject, m.from_email, m.to_email, m.intent,
+                       m.thread_key, m.received_at, m.created_at, m.read_at,
+                       substr(COALESCE(m.body, ''), 1, 160) AS preview,
+                       b.name AS business_name, b.city AS business_city,
+                       b.state AS business_state, c.full_name AS contact_name,
+                       c.email AS contact_email
+                FROM messages m
+                LEFT JOIN businesses b ON b.id = m.business_id
+                LEFT JOIN contacts c ON c.id = m.contact_id
+                WHERE {' AND '.join(where)}
+                ORDER BY COALESCE(m.received_at, m.created_at) DESC, m.created_at DESC
+                LIMIT ?""",
+            (*args, limit),
+        ))
+        return {
+            "count": len(data),
+            "total": sum(f["n"] for f in facets),
+            "unread": sum(int(f["unread"] or 0) for f in facets),
+            "intents": facets,
+            "results": data,
+        }
+    finally:
+        conn.close()
+
+
+def _reply_parent(conn, msg: dict) -> dict | None:
+    """The outbound message this reply answers, when we can actually prove it.
+
+    Mailgun hands us `In-Reply-To`, and outbound rows store the Mailgun id in
+    `provider_id`; both may carry angle brackets, so compare on the bare id. The
+    thread fallback exists because provider ids are absent on dry-run rows and on
+    mail imported before the pool rewrite - a wrong "no original found" is
+    cheaper than showing a reply next to an unrelated send, so the fallback only
+    considers outbound rows in the same thread that predate the reply.
+    """
+    replied = (msg.get("in_reply_to") or "").strip().strip("<>").strip()
+    if replied:
+        parent = conn.execute(
+            """SELECT id, subject, body, from_email, to_email, step_order,
+                      provider_status, sent_at, created_at
+               FROM messages
+               WHERE workspace_id = ? AND direction = 'outbound'
+                 AND provider_id IS NOT NULL
+                 AND REPLACE(REPLACE(provider_id, '<', ''), '>', '') = ?
+               ORDER BY created_at DESC LIMIT 1""",
+            (msg["workspace_id"], replied),
+        ).fetchone()
+        if parent:
+            return dict(parent)
+    key = (msg.get("thread_key") or "").strip()
+    if not key:
+        return None
+    parent = conn.execute(
+        """SELECT id, subject, body, from_email, to_email, step_order,
+                  provider_status, sent_at, created_at
+           FROM messages
+           WHERE workspace_id = ? AND direction = 'outbound' AND thread_key = ?
+             AND COALESCE(sent_at, created_at) <= ?
+           ORDER BY COALESCE(sent_at, created_at) DESC LIMIT 1""",
+        (msg["workspace_id"], key, msg.get("received_at") or msg.get("created_at") or ""),
+    ).fetchone()
+    return dict(parent) if parent else None
+
+
+@router.get("/inbox/{message_id}")
+def inbox_message(message_id: str) -> dict:
+    """One reply: full body, who it is from, and the message it answered."""
+    conn = connect()
+    try:
+        m = conn.execute(
+            """SELECT m.*, b.name AS business_name, b.city AS business_city,
+                      b.state AS business_state, b.phone AS business_phone,
+                      c.full_name AS contact_name, c.title AS contact_title,
+                      c.email AS contact_email, c.phone AS contact_phone
+               FROM messages m
+               LEFT JOIN businesses b ON b.id = m.business_id
+               LEFT JOIN contacts c ON c.id = m.contact_id
+               WHERE m.id = ? AND m.direction = 'inbound'""",
+            (message_id,),
+        ).fetchone()
+        if not m:
+            raise HTTPException(404, "inbound message not found")
+        msg = dict(m)
+        msg["parent"] = _reply_parent(conn, msg)
+        return msg
+    finally:
+        conn.close()
+
+
+@router.post("/inbox/{message_id}/read")
+def mark_inbox_read(message_id: str) -> dict:
+    """Remember that a human opened this reply. Idempotent by construction.
+
+    `COALESCE` keeps the FIRST read: re-opening a reply must not move the
+    timestamp forward, or "when was this read" answers a different question
+    every time someone clicks it. Only inbound rows are addressable - marking a
+    sent message read would be meaningless and is rejected rather than ignored.
+    """
+    conn = connect()
+    try:
+        cur = conn.execute(
+            """UPDATE messages SET read_at = COALESCE(read_at, ?)
+               WHERE id = ? AND direction = 'inbound'""",
+            (utcnow(), message_id),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(404, "inbound message not found")
+        row = conn.execute(
+            "SELECT id, read_at FROM messages WHERE id = ?", (message_id,),
+        ).fetchone()
+        return dict(row)
     finally:
         conn.close()
