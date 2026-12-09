@@ -159,6 +159,13 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("contacts", "phone", "TEXT"),
     ("contacts", "phone_source", "TEXT NOT NULL DEFAULT 'unknown'"),
     ("contacts", "phone_url", "TEXT"),
+    # --- sending pool (LR-07) ------------------------------------------------
+    # Which domain actually carried each message, and the pool's own account of
+    # why the others were passed over. Recorded per message rather than per
+    # campaign because "one domain went bad" is only diagnosable by looking at
+    # which leads went through it and which were skipped away from it.
+    ("messages", "sending_domain", "TEXT"),
+    ("messages", "sending_note", "TEXT"),
 ]
 
 
@@ -181,6 +188,11 @@ def init_db() -> None:
         applied = _ensure_columns(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_enroll_due ON enrollments(status, next_send_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_provider ON messages(provider_id)")
+        # Created after _ensure_columns: on an existing volume the column only
+        # exists once the migration above has added it, and schema.sql runs first.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_domain ON messages(sending_domain, created_at)"
+        )
         # Ownership lookups: the Leads view groups by client and the unassigned
         # bucket anti-joins on both columns, so both need an index.
         conn.commit()
