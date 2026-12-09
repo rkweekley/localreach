@@ -25,7 +25,11 @@ from .db import connect, new_id, utcnow
 
 router = APIRouter(prefix="/api/leads", tags=["leads"])
 
-STATUSES = {"new", "contacted", "replied", "meeting", "won", "lost", "unfit"}
+# The CRM ladder. `replied` and `unfit` are kept because rows written before the
+# ladder existed carry them and a status that fails validation is a lead the
+# operator cannot move.
+STATUSES = {"new", "researching", "qualified", "contacted", "followup", "replied",
+            "meeting", "proposal", "won", "lost", "not_interested", "unfit"}
 
 # A lead row is joined to its client, the newest evidence that put it there, and
 # the primary contact. Nothing here decides whether email may be sent - that is

@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Local end-to-end gate: boot the real app on a throwaway DB and assert the
+# API surface answers. Complements pytest, which never proves the app boots.
+#
+# Catches the failure mode this project has hit before: a router that exists in
+# the tree but is not reachable, or a module written from schema.sql that has
+# never served one real request.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+VENV=${LOCALREACH_VENV:-.venv-ci}
+PY=$VENV/bin/python
+if [ ! -x "$PY" ]; then
+  echo "e2e: missing venv ($PY) - run scripts/test.sh first" >&2
+  exit 2
+fi
+unset PYTHONPATH PYTHONHOME
+
+PORT=${E2E_PORT:-8123}
+TOKEN=e2e-token
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/lr-e2e.XXXXXX")
+DB=$WORK/localreach.db
+LOG=$WORK/server.log
+
+"$PY" - "$DB" <<'PY'
+import pathlib, sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.executescript((pathlib.Path("db") / "schema.sql").read_text())
+con.commit()
+con.close()
+PY
+
+LOCALREACH_DB="$DB" API_TOKEN="$TOKEN" DRY_RUN=1 \
+  "$PY" -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT" >"$LOG" 2>&1 &
+SRV=$!
+
+cleanup() {
+  kill "$SRV" 2>/dev/null || true
+  wait "$SRV" 2>/dev/null || true
+  [ "${E2E_KEEP:-0}" = 1 ] && { echo "e2e: kept workdir $WORK"; return 0; }
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+ready=0
+for _ in $(seq 1 60); do
+  if curl -fsS --max-time 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+    ready=1; break
+  fi
+  sleep 0.25
+done
+if [ "$ready" != 1 ]; then
+  echo "e2e: server never became healthy" >&2
+  tail -40 "$LOG" >&2
+  exit 1
+fi
+
+fail=0
+check() { # path expected-codes label
+  local path=$1 want=$2 label=${3:-$1} code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 \
+         -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT$path")
+  case ",$want," in
+    *",$code,"*) printf '  ok   %-34s %s\n' "$label" "$code" ;;
+    *)           printf '  FAIL %-34s %s (want %s)\n' "$label" "$code" "$want"; fail=1 ;;
+  esac
+}
+
+check /health                       200           "health"
+check /api/discovery/scope-options  200           "discovery scope-options"
+# 422 = route is mounted and validating (needs workspace_id). 409 = no workspace
+# yet. Both prove wiring; only 404 means the router is missing.
+check /api/overview                 200,409,422   "overview"
+check /api/messages                 200,409,422   "messages"
+check /api/tasks                    200,409,422   "tasks"
+
+body=$(curl -s --max-time 8 -H "Authorization: Bearer $TOKEN" \
+       "http://127.0.0.1:$PORT/api/discovery/scope-options")
+case "$body" in
+  *'"radii"'*) echo "  ok   scope-options payload" ;;
+  *)           echo "  FAIL scope-options payload: ${body:0:160}"; fail=1 ;;
+esac
+
+html=$(curl -s --max-time 8 "http://127.0.0.1:$PORT/")
+case "$html" in
+  *'data-view="overview"'*) echo "  ok   SPA shell" ;;
+  *)                        echo "  FAIL SPA shell"; fail=1 ;;
+esac
+
+if [ "$fail" -ne 0 ]; then
+  echo "e2e: FAIL" >&2
+  tail -40 "$LOG" >&2
+  exit 1
+fi
+echo "e2e: PASS"
