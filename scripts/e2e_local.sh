@@ -158,6 +158,13 @@ case "$schema" in
   *'/api/sending-domains"'*) echo "  ok   sending-domain activation in schema" ;;
   *)                         echo "  FAIL sending-domain activation missing from schema"; fail=1 ;;
 esac
+# Per-variant reporting is the only answer to "which copy won", and it is a
+# route nobody reaches unless it is mounted: on the fresh e2e DB it 404s for an
+# unknown sequence, so presence in the schema is what proves the wiring.
+case "$schema" in
+  *'/api/sequences/{sequence_id}/variants'*) echo "  ok   per-variant report in schema" ;;
+  *)                                         echo "  FAIL per-variant report missing from schema"; fail=1 ;;
+esac
 
 html=$(curl -s --max-time 8 "http://127.0.0.1:$PORT/")
 case "$html" in
