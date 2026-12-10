@@ -196,14 +196,24 @@ def choose_domain(message_id: str | None = None, *, sender: str | None = None) -
 
 def send(from_email: str, from_name: str, to_email: str, subject: str, body: str,
          reply_to: str | None = None, headers: dict | None = None,
-         attempt: int = 1, message_id: str | None = None) -> dict:
+         attempt: int = 1, message_id: str | None = None,
+         include_booking: bool = False) -> dict:
     """Returns {ok, provider_id, status, detail, domain, pool_mode, pool_note}.
 
     Never raises. `message_id` is the stable identity of this send (the row id the
     caller is about to write); it is what makes the pool pick reproducible, so
     pass it whenever the caller has one.
+
+    `include_booking` is for outbound messages to a prospect: it appends the
+    optional scheduling link as plain text if the caller's body does not already
+    carry it. Off by default so internal forwards (reply notifications) never get
+    a link meant for the prospect.
     """
     settings = get_settings()
+    if include_booking:
+        from . import ai  # local import: keeps the transport independent at load time
+
+        body = ai.ensure_booking(body)
 
     # The pool decides the domain and may rewrite the mailbox; the caller's
     # address stays the reference point so retries do not ratchet the domain.

@@ -19,7 +19,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from . import compliance, mailer
+from . import ai, compliance, mailer
 from .config import get_settings
 from .db import connect, new_id, rows, utcnow
 
@@ -696,7 +696,9 @@ def reply_in_thread(message_id: str, payload: ReplyIn) -> dict:
             raise HTTPException(409, f"{verdict.reason}: {verdict.detail}")
 
         token = compliance.unsubscribe_token(msg["workspace_id"], to_email)
-        sent_body = body + compliance.footer(ws, token)
+        # A reply is the warmest moment there is: carry the booking link as text
+        # so the prospect can pick a time instead of waiting on us to follow up.
+        sent_body = ai.ensure_booking(body) + compliance.footer(ws, token)
         raw_subject = (payload.subject or "").strip() or str(msg.get("subject") or "")
         subject = raw_subject
         if subject and not subject.lower().startswith("re:"):
@@ -712,6 +714,7 @@ def reply_in_thread(message_id: str, payload: ReplyIn) -> dict:
         sent = mailer.send(
             from_email, from_name, to_email, subject, sent_body,
             headers=headers, message_id=mid,
+            include_booking=True,
         )
 
         now = utcnow()

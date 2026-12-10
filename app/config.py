@@ -118,6 +118,10 @@ class Settings:
     mailgun_signing_key: str = ""
     mailgun_webhook_tolerance_s: int = 900
     reply_forward_to: str = ""
+    # A scheduling page (cal.com, Calendly, a Google appointment link). Optional
+    # on purpose: unset means no booking line anywhere, never a "grab a time
+    # here:" with nothing behind it.
+    booking_url: str = ""
     # compliance
     unsub_secret: str = ""
     allow_role_addresses: bool = False
@@ -188,6 +192,7 @@ def load() -> Settings:
         mailgun_signing_key=_s("MAILGUN_SIGNING_KEY"),
         mailgun_webhook_tolerance_s=_i("MAILGUN_WEBHOOK_TOLERANCE_S", 900),
         reply_forward_to=_s("REPLY_FORWARD_TO"),
+        booking_url=_s("BOOKING_URL").rstrip("/"),
         unsub_secret=unsub,
         allow_role_addresses=_b("ALLOW_ROLE_ADDRESSES"),
         send_tz=_s("SEND_TZ", "America/New_York"),
