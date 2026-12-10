@@ -17,9 +17,11 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 
+from . import compliance, mailer
 from .config import get_settings
-from .db import connect, rows, utcnow
+from .db import connect, new_id, rows, utcnow
 
 _INDEX = Path(__file__).resolve().parent / "static" / "index.html"
 
@@ -505,6 +507,7 @@ def inbox_message(message_id: str) -> dict:
             raise HTTPException(404, "inbound message not found")
         msg = dict(m)
         msg["parent"] = _reply_parent(conn, msg)
+        msg["thread"] = _thread(conn, msg)
         return msg
     finally:
         conn.close()
@@ -533,5 +536,211 @@ def mark_inbox_read(message_id: str) -> dict:
             "SELECT id, read_at FROM messages WHERE id = ?", (message_id,),
         ).fetchone()
         return dict(row)
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------
+# Replying in thread
+# --------------------------------------------------------------------------
+
+class ReplyIn(BaseModel):
+    """The one thing an operator types: the reply, plus an optional subject."""
+
+    body: str
+    subject: str | None = None
+
+
+def _own_message_id(msg: dict) -> str:
+    """This message's own Message-Id, bracketed, from what the webhook stored.
+
+    `provider_id` on an inbound row is the `Message-Id` header the sender used.
+    It is the only handle a reply can point `In-Reply-To` at, which is why the
+    webhook writes it: a reply that does not name the message it answers is a
+    brand new mail to the recipient, even if it looks like a thread to us.
+    """
+    raw = str(msg.get("provider_id") or "").strip().strip("<>").strip()
+    return f"<{raw}>" if "@" in raw else ""
+
+
+def _reply_headers(msg: dict) -> dict[str, str]:
+    """`In-Reply-To` / `References` for a reply to `msg`, from stored headers.
+
+    `in_reply_to` is the id the inbound message answered (the mail we sent) and
+    `provider_id` is its own id, so the chain reads oldest-first the way mail
+    clients walk it: "<our message> <their reply>". Nothing is invented: a row
+    with neither header gets no threading headers rather than a fabricated id
+    that would attach the reply to a conversation that does not exist.
+    """
+    own = _own_message_id(msg)
+    prior = str(msg.get("in_reply_to") or "").strip().strip("<>").strip()
+    chain: list[str] = []
+    if "@" in prior:
+        chain.append(f"<{prior}>")
+    if own:
+        chain.append(own)
+    if not chain:
+        return {}
+    return {"In-Reply-To": own or chain[-1], "References": " ".join(chain)}
+
+
+def _thread(conn, msg: dict, limit: int = 50) -> list[dict]:
+    """Every message sharing this reply's `thread_key`, oldest first."""
+    key = str(msg.get("thread_key") or "").strip()
+    if not key:
+        return []
+    return rows(conn.execute(
+        """SELECT id, direction, from_email, to_email, subject, body, intent,
+                  provider_status, in_reply_to, received_at, sent_at, created_at
+           FROM messages
+           WHERE workspace_id = ? AND thread_key = ?
+           ORDER BY COALESCE(received_at, sent_at, created_at) ASC, created_at ASC
+           LIMIT ?""",
+        (msg["workspace_id"], key, limit),
+    ))
+
+
+@router.post("/messages/{message_id}/reply")
+def reply_in_thread(message_id: str, payload: ReplyIn) -> dict:
+    """Answer an inbound message from the dashboard, in the thread it came from.
+
+    The reply has to leave through the same code as a campaign send, or the
+    inbox becomes a second write path that quietly skips suppression, the daily
+    cap and the sending-domain bookkeeping the campaigns path maintains. So the
+    order here is the campaign runner's: pick the domain, ask `check_send`, hand
+    the verdict's send to `mailer.send`, then record the row.
+
+    Two deliberate differences from a campaign send:
+
+    - The mail leaves from the mailbox the person wrote to. Routing a reply
+      through the pool would change the From: mid-conversation and burn the
+      trust the thread has already earned.
+    - The address is mailable by construction: their message reached this
+      inbox, which is stronger evidence than a verifier. Suppression, role
+      mailboxes and both caps still apply.
+    """
+    body = (payload.body or "").strip()
+    if not body:
+        raise HTTPException(400, "reply body is empty")
+
+    settings = get_settings()
+    conn = connect()
+    try:
+        src = conn.execute(
+            "SELECT * FROM messages WHERE id = ? AND direction = 'inbound'",
+            (message_id,),
+        ).fetchone()
+        if not src:
+            raise HTTPException(404, "inbound message not found")
+        msg = dict(src)
+
+        ws_row = conn.execute(
+            "SELECT * FROM workspaces WHERE id = ?", (msg["workspace_id"],),
+        ).fetchone()
+        if not ws_row:
+            raise HTTPException(404, "workspace not found")
+        ws = dict(ws_row)
+
+        contact = None
+        if msg.get("contact_id"):
+            contact = conn.execute(
+                "SELECT * FROM contacts WHERE id = ?", (msg["contact_id"],),
+            ).fetchone()
+        to_email = (
+            (contact["email"] if contact else "")
+            or msg.get("from_email")
+            or ""
+        ).strip()
+        if "@" not in to_email:
+            raise HTTPException(409, "no_email: the reply has no address to answer")
+
+        from_email = (msg.get("to_email") or "").strip() or settings.mailgun_sender
+        from_name = ws.get("name") or ""
+
+        mid = new_id()
+        route = mailer.choose_domain(mid, sender=from_email)
+        if route["from_email"] and route["from_email"] != from_email:
+            # The pool wanted to move the domain. A reply that leaves from a
+            # different domain than the one written to is a different sender
+            # answering under the same name, so refuse and say which is which.
+            raise HTTPException(
+                409,
+                f"domain_not_configured: cannot reply as {from_email}; "
+                f"the pool would send it from {route['from_email']}",
+            )
+
+        domain = compliance.domain_of(from_email)
+        status = ""
+        disabled_reason = ""
+        if domain:
+            rule = conn.execute(
+                "SELECT status, disabled_reason FROM sending_domains"
+                " WHERE lower(domain) = lower(?)",
+                (domain,),
+            ).fetchone()
+            if rule:
+                status = str(rule["status"] or "").strip().lower()
+                disabled_reason = str(rule["disabled_reason"] or "").strip()
+        if status and status != "enabled":
+            detail = f"sending domain {domain} is {status}"
+            if disabled_reason:
+                detail += f" ({disabled_reason})"
+            raise HTTPException(409, f"domain_disabled: {detail}")
+
+        verdict = compliance.check_send(
+            ws["id"], to_email, "verified", from_email, ws["daily_send_cap"],
+        )
+        if not verdict:
+            # `check_send` owns the vocabulary: suppression, role mailbox, the
+            # per-address cap and the per-domain cap all arrive as reason codes.
+            raise HTTPException(409, f"{verdict.reason}: {verdict.detail}")
+
+        token = compliance.unsubscribe_token(msg["workspace_id"], to_email)
+        sent_body = body + compliance.footer(ws, token)
+        raw_subject = (payload.subject or "").strip() or str(msg.get("subject") or "")
+        subject = raw_subject
+        if subject and not subject.lower().startswith("re:"):
+            subject = f"Re: {subject}"
+        elif not subject:
+            subject = "Re: your message"
+
+        headers = mailer.build_unsub_headers(
+            f"{settings.public_base_url}/u/{token}"
+        )
+        headers.update(_reply_headers(msg))
+
+        sent = mailer.send(
+            from_email, from_name, to_email, subject, sent_body,
+            headers=headers, message_id=mid,
+        )
+
+        now = utcnow()
+        conn.execute(
+            """INSERT INTO messages (id,workspace_id,contact_id,business_id,direction,
+               from_email,to_email,subject,body,provider_id,provider_status,in_reply_to,
+               thread_key,sending_domain,sending_note,sent_at,created_at)
+               VALUES (?,?,?,?,'outbound',?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (mid, msg["workspace_id"], msg.get("contact_id"), msg.get("business_id"),
+             from_email, to_email, subject, sent_body,
+             sent.get("provider_id"), sent.get("status"),
+             _own_message_id(msg) or None,
+             msg.get("thread_key"), sent.get("domain") or route["domain"],
+             sent.get("pool_note") or route["note"], now, now),
+        )
+        conn.commit()
+
+        if not sent.get("ok"):
+            # The row is kept on purpose: a reply that never left is something
+            # the operator has to see, not a 500 that leaves no trace.
+            raise HTTPException(502, f"send failed: {sent.get('detail')}")
+
+        saved = conn.execute(
+            "SELECT * FROM messages WHERE id = ?", (mid,),
+        ).fetchone()
+        return {
+            "ok": True,
+            "message": dict(saved),
+            "thread": _thread(conn, msg),
+        }
     finally:
         conn.close()
