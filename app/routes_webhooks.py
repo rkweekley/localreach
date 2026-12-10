@@ -148,12 +148,16 @@ async def inbound(request: Request) -> dict:
 
         thread_key = f"c:{contact_id}" if contact_id else f"m:{in_reply_to or msg_id}"
 
+        # `provider_id` holds this message's own Message-Id. Without it the row
+        # has no identity to point `In-Reply-To` at, so a reply written later
+        # from the dashboard cannot thread itself into the conversation and the
+        # recipient sees a new mail rather than an answer.
         conn.execute(
             """INSERT INTO messages (id,workspace_id,contact_id,business_id,direction,from_email,to_email,
-               subject,body,in_reply_to,thread_key,intent,received_at,created_at)
-               VALUES (?,?,?,?,'inbound',?,?,?,?,?,?,?,?,?)""",
+               subject,body,in_reply_to,provider_id,thread_key,intent,received_at,created_at)
+               VALUES (?,?,?,?,'inbound',?,?,?,?,?,?,?,?,?,?)""",
             (new_id(), wid, contact_id, business_id, from_email,
-             p.get("recipient") or "", subject, body, in_reply_to, thread_key,
+             p.get("recipient") or "", subject, body, in_reply_to, msg_id, thread_key,
              intent, utcnow(), utcnow()),
         )
 

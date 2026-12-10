@@ -607,6 +607,17 @@ async function openReply(id) {
   }
   const p = m.parent;
   const who = m.contact_name || m.from_email || "unknown sender";
+  // The whole thread when the server has one: an operator answering a mail needs
+  // the earlier turns in front of them, not just the message they clicked.
+  const conv = (m.thread && m.thread.length > 1)
+    ? threadBlock(m.thread)
+    : (p
+      ? '<div class="panel-h" style="margin-top:16px;padding:10px 0">' +
+          "<h3>The message this replied to</h3>" +
+          '<span class="pill info">' + esc(dt(p.sent_at || p.created_at)) + "</span></div>" +
+        '<pre class="msg-body">' + esc(p.subject || "(no subject)") + "\n\n" + esc(p.body || "(no body)") + "</pre>"
+      : '<p class="muted" style="margin:14px 0 0">The sent message this replied to was not found. ' +
+        "Replies are matched by Message-Id, then by thread; mail sent outside LocalReach has neither.</p>");
   openModal("Reply from " + who,
     '<div class="grid cards">' +
       info("Contact", who) +
@@ -617,14 +628,48 @@ async function openReply(id) {
     (m.subject ? '<div class="panel-h" style="margin-top:14px;padding:10px 0"><h3>' +
       esc(m.subject) + "</h3></div>" : "") +
     '<pre class="msg-body">' + esc(m.body || "(no body received)") + "</pre>" +
-    (p
-      ? '<div class="panel-h" style="margin-top:16px;padding:10px 0">' +
-          "<h3>The message this replied to</h3>" +
-          '<span class="pill info">' + esc(dt(p.sent_at || p.created_at)) + "</span></div>" +
-        '<pre class="msg-body">' + esc(p.subject || "(no subject)") + "\n\n" + esc(p.body || "(no body)") + "</pre>"
-      : '<p class="muted" style="margin:14px 0 0">The sent message this replied to was not found. ' +
-        "Replies are matched by Message-Id, then by thread; mail sent outside LocalReach has neither.</p>"),
-    '<button class="btn ghost" data-close>Close</button>');
+    conv +
+    '<div class="field" style="margin-top:16px"><label>Your reply</label>' +
+      '<textarea id="rpBody" rows="7" style="width:100%;font-family:inherit" ' +
+      'placeholder="Answer here and it goes out on the thread the first touch started."></textarea></div>' +
+    '<div class="err" id="rpErr"></div>',
+    '<button class="btn ghost sm" data-close>Close</button>' +
+    '<button class="btn sm" id="rpSend">Send reply</button>');
+  $("#rpSend").onclick = () => sendReply(id);
+}
+
+// The conversation, oldest first — the order the server sends it in, numbered
+// so a skipped turn is visible rather than silently absent.
+function threadBlock(thread) {
+  return '<div class="panel-h" style="margin-top:16px;padding:10px 0"><h3>Conversation</h3>' +
+      '<span class="pill info">' + thread.length + " messages</span></div>" +
+    thread.map((t, i) => '<div style="margin:10px 0 0">' +
+      '<div class="muted" style="font-size:12px">' + (i + 1) + " &middot; " +
+        (t.direction === "outbound" ? "We sent" : "They wrote") + " &middot; " +
+        esc(dt(t.sent_at || t.received_at || t.created_at)) + "</div>" +
+      '<pre class="msg-body">' + esc(t.body || "(no body)") + "</pre></div>").join("");
+}
+
+// One reply, through the same gate a campaign send goes through. The server
+// owns the threading headers and the compliance verdict; this only carries the
+// text and shows whatever reason comes back, so a blocked reply reads the same
+// here as it does in the sequence run.
+async function sendReply(id) {
+  const box = $("#rpBody"), err = $("#rpErr"), btn = $("#rpSend");
+  const body = (box.value || "").trim();
+  err.textContent = "";
+  if (!body) { err.textContent = "Write a reply first."; box.focus(); return; }
+  btn.disabled = true; btn.textContent = "Sending…";
+  try {
+    await api("/api/messages/" + encodeURIComponent(id) + "/reply",
+      { method: "POST", body: JSON.stringify({ body }) });
+    toast("Reply sent in thread", "ok");
+    closeModal();
+    await loadInbox();
+  } catch (e) {
+    err.textContent = e.message;
+    btn.disabled = false; btn.textContent = "Send reply";
+  }
 }
 async function viewInbox(v) {
   v.innerHTML =
