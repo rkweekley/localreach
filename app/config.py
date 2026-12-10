@@ -101,6 +101,13 @@ def _ratio(name: str, default: float) -> float:
     return value if 0 < value <= 1 else default
 
 
+# A/B evidence floor (LR-15). Below this many sends an arm's reply rate is a
+# rumour: 1 reply out of 3 sends is 33% and decides nothing. The endpoint reports
+# the rate anyway and marks the arm, because hiding a small arm is how a losing
+# variant quietly becomes "the winner". Tune with VARIANT_SAMPLE_FLOOR.
+DEFAULT_VARIANT_SAMPLE_FLOOR = 30
+
+
 @dataclass(frozen=True)
 class Settings:
     env: str = "development"
@@ -137,6 +144,8 @@ class Settings:
     bounce_pause_min_volume: int = DEFAULT_BOUNCE_PAUSE_MIN_VOLUME
     complaint_pause_rate: float = DEFAULT_COMPLAINT_PAUSE_RATE
     complaint_pause_min_volume: int = DEFAULT_COMPLAINT_PAUSE_MIN_VOLUME
+    # Sends an A/B arm needs before its reply rate is worth reading (LR-15).
+    variant_sample_floor: int = DEFAULT_VARIANT_SAMPLE_FLOOR
     # storage
     db_path: str = "localreach.db"
     outbox_dir: str = "./outbox"
@@ -202,6 +211,7 @@ def load() -> Settings:
         bounce_pause_min_volume=max(_i("BOUNCE_PAUSE_MIN_VOLUME", DEFAULT_BOUNCE_PAUSE_MIN_VOLUME), 1),
         complaint_pause_rate=_ratio("COMPLAINT_PAUSE_RATE", DEFAULT_COMPLAINT_PAUSE_RATE),
         complaint_pause_min_volume=max(_i("COMPLAINT_PAUSE_MIN_VOLUME", DEFAULT_COMPLAINT_PAUSE_MIN_VOLUME), 1),
+        variant_sample_floor=max(_i("VARIANT_SAMPLE_FLOOR", DEFAULT_VARIANT_SAMPLE_FLOOR), 1),
         db_path=_s("LOCALREACH_DB", str(Path(__file__).resolve().parent.parent / "localreach.db")),
         outbox_dir=_s("OUTBOX_DIR", "./outbox"),
         ai_base_url=_s("AI_BASE_URL"),
