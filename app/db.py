@@ -89,6 +89,9 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     # A/B: how much of the split a step gets (NULL = 1, an even share), and
     # which variant a send used, kept on the message for post-hoc analysis.
     ("sequence_steps", "variant_weight", "INTEGER"),
+    # A retired A/B arm keeps its row and its message history; only the draw
+    # stops choosing it. Deleting the loser would erase the evidence that it lost.
+    ("sequence_steps", "is_active", "INTEGER"),
     ("messages", "variant_step_id", "TEXT"),
     # The agent writes a first-touch email for each specific lead, grounded in the
     # signal it found. Kept on the lead row so a human can read it before anything

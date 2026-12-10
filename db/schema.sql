@@ -131,6 +131,9 @@ CREATE TABLE IF NOT EXISTS sequence_steps (
   body_template TEXT,                  -- supports {{variables}} and {{ai_snippet}}
   variant_of    TEXT,                  -- A/B: step id this is a variant of
   variant_weight INTEGER,              -- A/B share; NULL means 1 (even split)
+  -- 0 means this arm has been retired after a promotion (LR-16). The row and
+  -- every message that names it stay: history is the evidence for the decision.
+  is_active     INTEGER NOT NULL DEFAULT 1,
   created_at    TEXT NOT NULL,
   UNIQUE (sequence_id, step_order, variant_of)
 );
@@ -160,6 +163,27 @@ CREATE TABLE IF NOT EXISTS enrollment_variants (
   assigned_at     TEXT NOT NULL,
   PRIMARY KEY (enrollment_id, base_step_id)
 );
+
+-- Every promotion check leaves a row: what was compared, on how many sends, at
+-- what thresholds, and what was decided. "We promoted the winner" without the
+-- numbers is the claim this table exists to make impossible to fake, and the
+-- `promoted` rows are what makes a re-run a no-op instead of a second promotion.
+CREATE TABLE IF NOT EXISTS sequence_decisions (
+  id             TEXT PRIMARY KEY,
+  workspace_id   TEXT NOT NULL REFERENCES workspaces(id),
+  sequence_id    TEXT NOT NULL REFERENCES sequences(id),
+  base_step_id   TEXT,                  -- the A/B family this row is about
+  step_order     INTEGER,
+  decision       TEXT NOT NULL,         -- promoted | no_decision
+  reason         TEXT NOT NULL,         -- insufficient_sample | tie | lift_below_bar | promoted
+  winner_step_id TEXT,
+  loser_step_id  TEXT,
+  min_sample     INTEGER NOT NULL,
+  min_lift       REAL NOT NULL,
+  detail         TEXT NOT NULL,         -- JSON: both arms' numbers and the lift
+  created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decision_sequence ON sequence_decisions (sequence_id, created_at DESC);
 
 -- ============ messages ============
 CREATE TABLE IF NOT EXISTS messages (
