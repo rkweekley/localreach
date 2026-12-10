@@ -528,177 +528,70 @@ def stats(sequence_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Per-variant performance (LR-15)
+# Per-variant performance (LR-15) and winner promotion (LR-16)
 #
-# A total cannot be compared with anything, so every number below is computed
-# from the arm it belongs to: a variant's reply rate is that variant's replies
-# over *that variant's* sends. Anything else is a campaign number wearing a
-# variant's name.
+# Both read `schedule.variant_arms` — the same function, the same attribution
+# rules, the same numbers. The report and the promotion disagreeing about how
+# many sends an arm received is exactly how a winner gets promoted on evidence
+# nobody can find afterwards.
 # ---------------------------------------------------------------------------
-
-# Mirrors deliverability.HARD_FAILURE_SEVERITIES: only a permanent failure is a
-# bounce. A 4xx is the receiver asking us to come back later.
-_HARD_FAILURE_SEVERITIES = {"permanent"}
-
-# A provider that refused the handoff never reached an inbox, so it can neither
-# be replied to nor bounce. Those rows stay out of the denominator; everything
-# else (including a dry run, which is a real render and a real routing decision)
-# counts as a send.
-_NOT_SENT_STATUSES = ("failed", "unconfigured")
-
-
-def _rate(numerator: int, denominator: int) -> float | None:
-    """A rate computed from its own denominator, or None when there is none.
-
-    None rather than 0.0: an arm with no sends has no reply rate, and reporting
-    "0%" would read as "this variant failed" instead of "there is no data".
-    """
-    if denominator <= 0:
-        return None
-    return round(numerator / denominator, 4)
-
-
-def _subject_label(subject: str | None) -> str | None:
-    """The variant's subject, collapsed to one line so two arms can be told apart."""
-    text = " ".join(str(subject or "").split())
-    return text[:80] or None
 
 
 @router.get("/sequences/{sequence_id}/variants")
 def variant_performance(sequence_id: str, min_sample: int | None = Query(default=None, ge=1)) -> dict:
     """Per-arm sent / replies / reply_rate / bounces for one sequence.
 
-    Attribution rules, because they decide whether the comparison means anything:
-
-      * sent — outbound message rows carrying a `variant_step_id`, minus the ones
-        the provider refused. The column exists precisely so an A/B arm is still
-        known after the fact, including the control arm (which records its own
-        step id).
-
-      * replies — an inbound message has no `enrollment_id` (the webhook links it
-        to a contact, not to a send), so a reply is matched to the send it
-        answers: same contact, received at or after that send. One reply answers
-        one send, hence COUNT(DISTINCT outbound), so a chatty lead cannot make a
-        variant look better than it is.
-
-      * bounces — hard bounces only, read from the stored provider event and
-        joined on Message-Id, the same rule the deliverability guard uses.
-
     Ordering is by (step_order, control first, step id) and the rates are
     rounded, so the response diffs cleanly between runs. Arms below the floor are
     still reported with their real numbers, marked `sample_size: low`, and carry
     a warning: hiding a thin arm is how a losing variant quietly becomes the
     winner.
+
+    See `app.schedule.variant_arms` for the attribution rules themselves.
     """
     settings = get_settings()
     floor = int(min_sample or settings.variant_sample_floor)
-    not_sent = ",".join("?" * len(_NOT_SENT_STATUSES))
 
     conn = connect()
     try:
         if not conn.execute("SELECT 1 FROM sequences WHERE id = ?", (sequence_id,)).fetchone():
             raise HTTPException(404, "sequence not found")
-
-        steps = rows(conn.execute(
-            """SELECT id, step_order, subject_template, variant_of, variant_weight
-                 FROM sequence_steps WHERE sequence_id = ? ORDER BY step_order, id""",
-            (sequence_id,),
-        ))
-
-        counts = {
-            r["variant_id"]: r
-            for r in rows(conn.execute(
-                f"""SELECT m.variant_step_id AS variant_id,
-                           COUNT(*) AS sent,
-                           SUM(CASE WHEN EXISTS (
-                                 SELECT 1 FROM messages r
-                                  WHERE r.direction = 'inbound'
-                                    AND r.contact_id = m.contact_id
-                                    AND COALESCE(r.received_at, r.created_at)
-                                        >= COALESCE(m.sent_at, m.created_at)
-                               ) THEN 1 ELSE 0 END) AS replies
-                      FROM messages m JOIN enrollments e ON e.id = m.enrollment_id
-                     WHERE e.sequence_id = ? AND m.direction = 'outbound'
-                       AND m.variant_step_id IS NOT NULL
-                       AND COALESCE(m.provider_status, '') NOT IN ({not_sent})
-                     GROUP BY m.variant_step_id""",
-                (sequence_id, *_NOT_SENT_STATUSES),
-            ))
-        }
-
-        bounced: dict[str, set[str]] = {}
-        for ev in rows(conn.execute(
-            """SELECT m.variant_step_id AS variant_id, m.id AS message_id, ev.payload AS payload
-                 FROM messages m
-                 JOIN enrollments e ON e.id = m.enrollment_id
-                 JOIN events ev ON ev.message_id = m.provider_id
-                WHERE e.sequence_id = ? AND m.direction = 'outbound'
-                  AND m.variant_step_id IS NOT NULL AND ev.type = 'failed'""",
-            (sequence_id,),
-        )):
-            try:
-                payload = json.loads(ev["payload"] or "{}")
-            except (TypeError, ValueError):
-                payload = {}
-            if str(payload.get("severity") or "").strip().lower() in _HARD_FAILURE_SEVERITIES:
-                bounced.setdefault(ev["variant_id"], set()).add(ev["message_id"])
-
-        # The arms that exist: every group of steps that shares a step_order and
-        # actually splits (a sibling, or a step declared as a variant of another).
-        # A step with no sibling is not an arm and has nothing to compare.
-        groups: dict[int, list[dict]] = {}
-        for st in steps:
-            groups.setdefault(int(st["step_order"]), []).append(st)
-        chosen: list[dict] = []
-        for order in sorted(groups):
-            group = groups[order]
-            if len(group) > 1 or any(g["variant_of"] for g in group):
-                chosen.extend(group)
-
-        # A send can name an arm whose step row has since been edited away.
-        # Report those under their own id instead of dropping real sends.
-        known = {st["id"] for st in chosen}
-        for variant_id in sorted(set(counts) - known):
-            chosen.append({"id": variant_id, "step_order": None, "subject_template": None,
-                           "variant_of": None, "variant_weight": None})
-
-        def order_key(st: dict) -> tuple:
-            return (
-                st["step_order"] if st["step_order"] is not None else 10 ** 6,
-                1 if st["variant_of"] else 0,   # control arm first
-                st["id"],
-            )
-
-        variants = []
-        for st in sorted(chosen, key=order_key):
-            row = counts.get(st["id"])
-            sent = int(row["sent"] or 0) if row else 0
-            replies = int(row["replies"] or 0) if row else 0
-            bounces = len(bounced.get(st["id"], ()))
-            if sent == 0:
-                sample, warning = "none", "no sends yet: rates are null, not zero"
-            elif sent < floor:
-                sample = "low"
-                warning = (f"only {sent} sends, below the {floor}-send floor: "
-                           "the rate is not evidence yet")
-            else:
-                sample, warning = "ok", None
-            variants.append({
-                "variant_step_id": st["id"],
-                "step_order": st["step_order"],
-                "arm": "variant" if st["variant_of"] else "control",
-                "variant_of": st["variant_of"],
-                "weight": int(st["variant_weight"] or 1),
-                "subject": _subject_label(st["subject_template"]),
-                "sent": sent,
-                "replies": replies,
-                "reply_rate": _rate(replies, sent),
-                "bounces": bounces,
-                "bounce_rate": _rate(bounces, sent),
-                "sample_size": sample,
-                "warning": warning,
-            })
-
+        variants = schedule.variant_arms(conn, sequence_id, floor)
         return {"sequence_id": sequence_id, "min_sample": floor, "variants": variants}
     finally:
         conn.close()
+
+
+@router.post("/sequences/{sequence_id}/promote")
+def promote_variant(
+    sequence_id: str,
+    min_sample: int | None = Query(default=None, ge=1),
+    min_lift: float | None = Query(default=None, ge=0, le=1),
+) -> dict:
+    """Check every A/B family in this sequence and apply a promotion if earned.
+
+    `min_sample` overrides the configured per-arm send floor for this call and
+    `min_lift` overrides the configured absolute reply-rate lift (`0.05` = five
+    percentage points). Both fall back to settings, so the defaults live in one
+    place.
+
+    Returns one entry per family, including the ones that came back
+    `no_decision`, with the sentence explaining why. Nothing is deleted: a
+    promoted arm is deactivated (`is_active = 0`) so its sends stay in the
+    report, and the decision itself is written to `sequence_decisions` plus an
+    `activities` note carrying the numbers.
+
+    Running it twice is safe: a family with a promotion on record comes back
+    `noop` / `already_promoted` and writes nothing.
+    """
+    conn = connect()
+    try:
+        result = schedule.promote_winner(
+            conn, sequence_id, min_sample=min_sample, min_lift=min_lift
+        )
+        if result is None:
+            raise HTTPException(404, "sequence not found")
+        return result
+    finally:
+        conn.close()
+
