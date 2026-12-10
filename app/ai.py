@@ -11,11 +11,14 @@ Two deliberate choices:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
 import urllib.parse
 import urllib.request
+
+log = logging.getLogger(__name__)
 
 LENGTHS = {60: "under 60 words", 100: "60-100 words", 150: "100-150 words"}
 
@@ -49,6 +52,74 @@ INTENT_RULES = [
     ("wrong_person", r"\b(wrong person|not my (department|area)|reach out to|contact .{0,20} instead)\b"),
     ("ooo", r"\b(out of (the )?office|on vacation|maternity leave|will return)\b"),
 ]
+
+
+# ---------------------------------------------------------------------------
+# Booking link (LR-13)
+#
+# Every competitor closes the loop with a calendar. The link is optional: an
+# operator who has never set BOOKING_URL gets no booking line at all, rather
+# than a "grab a time here:" with nothing behind it. Templates ask for the link
+# with {{booking_url}}, which is filled at send time from config.
+# ---------------------------------------------------------------------------
+BOOKING_PLACEHOLDER = "{{booking_url}}"
+BOOKING_LEAD_IN = "If it's easier, grab a time that works here:"
+
+
+class BookingUrlMissing(ValueError):
+    """A template asked for {{booking_url}} while BOOKING_URL is unset."""
+
+
+def booking_url() -> str:
+    """The configured scheduling link, or "" when the operator has not set one."""
+    from .config import get_settings  # local import: config imports nothing from ai
+
+    return (get_settings().booking_url or "").strip().rstrip("/")
+
+
+def booking_line(url: str | None = None) -> str:
+    """The one-sentence invite plus its link, or "" when no link is configured."""
+    link = booking_url() if url is None else (url or "").strip().rstrip("/")
+    return f"{BOOKING_LEAD_IN} {link}" if link else ""
+
+
+def resolve_booking(text: str, url: str | None = None, strict: bool = False) -> str:
+    """Fill {{booking_url}}, or drop the whole line that was carrying it.
+
+    The placeholder owns its line: put `{{booking_url}}` on a line by itself and
+    the template is inert until an operator sets BOOKING_URL. A template is
+    written once and sent for months, so when the link is unset the entire line
+    goes (logged) rather than shipping "grab a time here:" with nothing behind
+    it. `strict=True` raises instead, which is how tests and template validation
+    catch a step that promises a link the config cannot deliver.
+    """
+    text = text or ""
+    if BOOKING_PLACEHOLDER not in text:
+        return text
+    link = booking_url() if url is None else (url or "").strip().rstrip("/")
+    if link:
+        return text.replace(BOOKING_PLACEHOLDER, link)
+    if strict:
+        raise BookingUrlMissing(
+            "template references {{booking_url}} but BOOKING_URL is not set"
+        )
+    log.warning("BOOKING_URL is not set; dropping the booking line from this send")
+    kept = [line for line in text.splitlines() if BOOKING_PLACEHOLDER not in line]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip("\n")
+
+
+def ensure_booking(text: str, url: str | None = None) -> str:
+    """Guarantee the plain-text body carries the booking link, exactly once.
+
+    Called on the text part right before a send. An anchor can be stripped by a
+    client; a bare URL cannot, so an interested prospect always has something to
+    act on. Idempotent: a body that already carries the link is left alone.
+    """
+    out = resolve_booking(text, url)
+    link = booking_url() if url is None else (url or "").strip().rstrip("/")
+    if not link or link in out:
+        return out
+    return (out.rstrip() + "\n\n" + booking_line(link)).strip()
 
 
 def _llm(prompt: str, max_tokens: int = 400, temperature: float = 0.4) -> str | None:
@@ -239,6 +310,7 @@ def _fallback_email(profile: dict, business: dict, contact: dict | None, brief: 
         f"{observed.rstrip('.')}.\n\n"
         f"{offer}.{proof}\n\n"
         f"Worth a two-minute call this week, or should I leave you alone?\n\n"
+        f"{BOOKING_LEAD_IN} {BOOKING_PLACEHOLDER}\n\n"
         f"{signature}"
     )
     return {"subject": subject, "body": body.strip()}
@@ -354,6 +426,10 @@ def draft_email(profile: dict | None, business: dict | None, contact: dict | Non
             cand_check = voice_check.lint(subject, cand)
             if _hard_count(cand_check) < _hard_count(check) or cand_check["ok"]:
                 body, check = cand, cand_check
+    # Last step before the draft is stored: drop a booking line the config
+    # cannot fill, or add the link when the model wrote copy without one, so
+    # the stored body is the one an interested prospect can act on.
+    body = ensure_booking(body)
     return {
         "subject": subject[:160],
         "body": body,

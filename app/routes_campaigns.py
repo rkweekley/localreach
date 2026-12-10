@@ -343,6 +343,7 @@ def tick(workspace_id: str, limit: int = 25) -> dict:
                 "state": biz["state"],
                 "category": biz["category"],
                 "contact_first_name": (contact["full_name"] or "there").split(" ")[0],
+                "booking_url": ai.booking_url(),
             }
             body_tpl = step["body_template"] or ""
             snippet_text = None
@@ -367,6 +368,10 @@ def tick(workspace_id: str, limit: int = 25) -> dict:
                 snippet_text = gen["text"]
                 body_tpl = body_tpl.replace("{{ai_snippet}}", snippet_text)
 
+            # A template may close with {{booking_url}}. Fill it here, or drop the
+            # line with a logged warning when no link is configured, so a step
+            # never ships a booking label with nowhere to click.
+            body_tpl = ai.resolve_booking(body_tpl)
             body = render(body_tpl, ctx)
             subject = render(step["subject_template"] or "", ctx)
 
@@ -382,8 +387,12 @@ def tick(workspace_id: str, limit: int = 25) -> dict:
                 if (override["override_body"] or "").strip():
                     # Rendered, not pasted: a client's first-touch template keeps
                     # {{business_name}}/{{city}} so one note can serve every lead.
-                    body = render(override["override_body"].strip(), ctx)
+                    body = render(ai.resolve_booking(override["override_body"].strip()), ctx)
                     snippet_text = snippet_text or "lead-research"
+
+            # The link goes in as plain text ahead of the compliance footer: an
+            # anchor can be stripped by a client, a bare URL cannot.
+            body = ai.ensure_booking(body)
 
             token = compliance.unsubscribe_token(workspace_id, contact["email"])
             if client:
@@ -403,6 +412,7 @@ def tick(workspace_id: str, limit: int = 25) -> dict:
                 reply_to=reply_to,
                 headers=mailer.build_unsub_headers(unsub_url),
                 message_id=mid,
+                include_booking=True,
             )
 
             conn.execute(

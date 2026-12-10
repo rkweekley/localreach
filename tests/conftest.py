@@ -10,6 +10,11 @@ os.environ["LOCALREACH_DB"] = str(ROOT / "test.db")
 os.environ["DRY_RUN"] = "1"
 os.environ["UNSUB_SECRET"] = "test-secret-0123456789abcdef0123456789"
 os.environ["PUBLIC_BASE_URL"] = "http://testserver"
+
+# The booking link is opt-in per test. A developer who has BOOKING_URL exported
+# in their shell would otherwise make the "unset" assertions quietly pass or
+# fail depending on their machine.
+os.environ.pop("BOOKING_URL", None)
 # The API is authenticated even in tests: a test suite that bypasses auth stops
 # proving that auth works.
 os.environ["API_TOKEN"] = "test-token-0123456789abcdef"
