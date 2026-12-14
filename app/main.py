@@ -26,6 +26,7 @@ from . import (
     routes_data,
     routes_discovery,
     routes_leads,
+    routes_playbooks,
     routes_research,
     routes_report,
     routes_ui,
@@ -62,6 +63,7 @@ app.include_router(routes_ai.router, dependencies=_auth)
 app.include_router(routes_research.router, dependencies=_auth)
 app.include_router(routes_discovery.router, dependencies=_auth)
 app.include_router(routes_report.router, dependencies=_auth)
+app.include_router(routes_playbooks.router, dependencies=_auth)
 app.include_router(routes_ui.router, dependencies=_auth)
 # Public surface: the dashboard shell, signed-token opt-out, then HMAC-verified webhooks.
 app.include_router(routes_ui.public)

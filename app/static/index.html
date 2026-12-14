@@ -1997,11 +1997,26 @@ async function rsBatchResearch() {
 async function viewSequences(v) {
   v.innerHTML =
     '<div class="h"><div><h2>Sequences</h2><p>Multi-step email cadence. Dry run writes to the outbox without sending.</p></div>' +
-      '<div class="row"><button class="btn ghost" id="btnTick">Run tick now</button><button class="btn" id="btnNewSeq">New sequence</button></div></div>' +
+      '<div class="row"><button class="btn ghost" id="btnPlaybooks">Install playbooks</button>' +
+      '<button class="btn ghost" id="btnTick">Run tick now</button><button class="btn" id="btnNewSeq">New sequence</button></div></div>' +
     '<div id="seqWrap"><div class="empty">Loading…</div></div>';
   $("#btnNewSeq").onclick = newSequenceModal;
   $("#btnTick").onclick = runTick;
+  $("#btnPlaybooks").onclick = installPlaybooks;
   await loadSequences();
+}
+
+async function installPlaybooks() {
+  if (!state.ws) return toast("Select a workspace first", "bad");
+  try {
+    const r = await api("/api/playbooks/install", {method: "POST", body: JSON.stringify({workspace_id: state.ws})});
+    if (r.installed.length) {
+      toast("Installed " + r.installed.length + " draft playbooks. Edit the skeletons before activating.", "ok");
+    } else {
+      toast("Playbooks already installed in this workspace", "ok");
+    }
+    await loadSequences();
+  } catch (err) { toast(err.message, "bad"); }
 }
 
 async function loadSequences() {
@@ -2010,7 +2025,7 @@ async function loadSequences() {
     state.seqs = await api("/api/sequences?" + q({workspace_id: state.ws}));
   } catch (err) { wrap.innerHTML = '<div class="panel"><div class="empty">' + esc(err.message) + "</div></div>"; return; }
   if (!state.seqs.length) {
-    wrap.innerHTML = '<div class="panel"><div class="empty">No sequences yet. Start with a 3-step cadence: intro, value, close.</div></div>';
+    wrap.innerHTML = '<div class="panel"><div class="empty">No sequences yet. Start with a 3-step cadence: intro, value, close, or install a vertical playbook as a starting point to edit.</div></div>';
     return;
   }
   wrap.innerHTML = '<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">' +
