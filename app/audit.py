@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
-import httpx
+from . import net
 
 UA = "Mozilla/5.0 (compatible; LocalReachAudit/1.0; +https://reach.cyberalsolutions.com)"
 TIMEOUT = 8.0
@@ -61,16 +61,16 @@ class Page:
 
 def fetch(url: str) -> Page:
     """One GET, no retries, no JS. If the server needs a browser to answer, the
-    audit reports `site_down` rather than pretending it looked fine."""
+    audit reports `site_down` rather than pretending it looked fine.
+
+    Goes through `net.safe_fetch`, so a private/loopback/link-local target (or a
+    redirect to one) is refused before a socket is opened.
+    """
     try:
-        with httpx.Client(timeout=TIMEOUT, follow_redirects=True,
-                          headers={"user-agent": UA}) as client:
-            started = datetime.now(timezone.utc)
-            r = client.get(url)
-            elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-            return Page(url=str(r.url), status=r.status_code,
-                        headers={k.lower(): v for k, v in r.headers.items()},
-                        text=r.text[:400_000], elapsed=elapsed)
+        r = net.safe_fetch(url, headers={"User-Agent": UA}, timeout=TIMEOUT,
+                           max_bytes=2_000_000)
+        return Page(url=r.url, status=r.status, headers=r.headers,
+                    text=r.text[:400_000], elapsed=r.elapsed)
     except Exception as exc:  # noqa: BLE001
         return Page(url=url, status=0, error=f"{type(exc).__name__}: {exc}")
 

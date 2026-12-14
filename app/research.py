@@ -28,6 +28,8 @@ import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 
+from . import net
+
 UA = "LocalReachBot/1.0 (+https://reach.cyberalsolutions.com; prospect research)"
 MAX_BYTES = 512 * 1024
 TIMEOUT = 10
@@ -105,62 +107,41 @@ def normalize_url(raw: str) -> tuple[str, str]:
 def _assert_public(host: str) -> None:
     """Refuse anything that could reach the host network or cloud metadata."""
     try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror as exc:
+        net.resolve_host(host)
+    except net.ResolveError as exc:
         raise ResearchError(f"Could not resolve {host} — check the spelling") from exc
-    for info in infos:
-        addr = info[4][0]
-        ip = socket.inet_pton(socket.AF_INET6, addr) if ":" in addr else socket.inet_aton(addr)
-        if _is_private(addr, ip):
-            raise ResearchError(
-                f"{host} resolves to a private address ({addr}); refusing to fetch it"
-            )
-
-
-def _is_private(addr: str, packed: bytes) -> bool:
-    import ipaddress
-
-    try:
-        ip = ipaddress.ip_address(addr.split("%")[0])
-    except ValueError:
-        return True
-    return (
-        ip.is_private or ip.is_loopback or ip.is_link_local
-        or ip.is_reserved or ip.is_multicast or ip.is_unspecified
-    )
+    except net.UnsafeAddressError as exc:
+        raise ResearchError(str(exc)) from exc
 
 
 # --------------------------------------------------------------------- fetching
 
 def fetch(url: str) -> tuple[str, str]:
     """GET one page. Returns (html, final_url). Raises ResearchError."""
-    parts = urllib.parse.urlsplit(url)
-    _assert_public(parts.hostname or "")
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": UA,
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Accept-Encoding": "identity",  # no gzip: keeps stdlib-only handling honest
-        },
-    )
-    ctx = ssl.create_default_context()
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT, context=ctx) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "html" not in ctype and "xml" not in ctype and ctype:
-                raise ResearchError(f"That URL served {ctype.split(';')[0]}, not a web page")
-            raw = resp.read(MAX_BYTES)
-            charset = resp.headers.get_content_charset() or "utf-8"
-            return raw.decode(charset, errors="replace"), resp.geturl()
-    except ResearchError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise ResearchError(f"The site answered HTTP {exc.code} for {url}") from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout, ssl.SSLError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        raise ResearchError(f"Could not load {url}: {reason}") from exc
+        resp = net.safe_fetch(
+            url,
+            headers={
+                "User-Agent": UA,
+                "Accept": "text/html,application/xhtml+xml",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Accept-Encoding": "identity",  # no gzip: keeps stdlib-only handling honest
+            },
+            timeout=TIMEOUT,
+            max_bytes=MAX_BYTES,
+        )
+    except net.ResolveError as exc:
+        host = urllib.parse.urlsplit(url).hostname or ""
+        raise ResearchError(f"Could not resolve {host} — check the spelling") from exc
+    except net.SafeFetchError as exc:
+        raise ResearchError(f"Could not load {url}: {exc}") from exc
+
+    if resp.status >= 400:
+        raise ResearchError(f"The site answered HTTP {resp.status} for {url}")
+    ctype = resp.headers.get("content-type", "").lower()
+    if "html" not in ctype and "xml" not in ctype and ctype:
+        raise ResearchError(f"That URL served {ctype.split(';')[0]}, not a web page")
+    return resp.text, resp.url
 
 
 # --------------------------------------------------------------------- parsing
