@@ -21,11 +21,10 @@ from __future__ import annotations
 
 import json
 import re
-import ssl
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+
+from . import net
 
 UA = "Reach/1.2 (prospect research; contact: ops@cyberalsolutions.com)"
 
@@ -61,24 +60,28 @@ def _sig(kind: str, title: str, evidence: str, source_url: str, *,
             "observed_at": _now()}
 
 
-def _fetch(url: str, timeout: float = 8.0) -> tuple[int, str, bytes, str] | None:
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html"})
-    ctx = ssl.create_default_context()
+def _fetch(url: str, timeout: float = 8.0) -> tuple[int, str, bytes, str]:
+    """Fetch a prospect URL through the shared SSRF guard.
+
+    Refusals and transport failures both come back as the error tuple
+    (-1, url, b"", ""); a TLS failure keeps its special (0, url, b"ssl", "")
+    shape so `site_signals` can report missing HTTPS.
+    """
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-            body = r.read(120_000)
-            ctype = r.headers.get("content-type", "")
-            if "html" not in ctype.lower() and "text" not in ctype.lower():
-                return r.status, r.geturl(), b"", ctype
-            return r.status, r.geturl(), body, ctype
-    except urllib.error.HTTPError as e:
-        return e.code, url, b"", ""
-    except urllib.error.URLError as e:
-        if isinstance(getattr(e, "reason", None), ssl.SSLError):
+        r = net.safe_fetch(url, headers={"User-Agent": UA, "Accept": "text/html"},
+                           timeout=timeout, max_bytes=120_000)
+    except net.FetchError as exc:
+        if exc.ssl_error:
             return 0, url, b"ssl", ""
         return -1, url, b"", ""
-    except Exception:
+    except net.SafeFetchError:
         return -1, url, b"", ""
+    except Exception:  # noqa: BLE001
+        return -1, url, b"", ""
+    ctype = r.headers.get("content-type", "")
+    if "html" not in ctype.lower() and "text" not in ctype.lower():
+        return r.status, r.url, b"", ctype
+    return r.status, r.url, r.body, ctype
 
 
 def site_signals(business: dict, *, deep: bool = False) -> tuple[list[dict], str]:
@@ -191,12 +194,13 @@ def multi_location_signals(businesses: list[dict]) -> dict[str, list[dict]]:
 
 def _search(query: str, key: str, timeout: float = 10.0) -> list[dict]:
     url = "https://api.search.brave.com/res/v1/web/search?" + urllib.parse.urlencode({"q": query, "count": 5})
-    req = urllib.request.Request(url, headers={"Accept": "application/json",
-                                               "X-Subscription-Token": key,
-                                               "User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            payload = json.loads(r.read(200_000))
+        r = net.safe_fetch(url, headers={
+            "Accept": "application/json",
+            "X-Subscription-Token": key,
+            "User-Agent": UA,
+        }, timeout=timeout, max_bytes=200_000)
+        payload = json.loads(r.body)
     except Exception:
         return []
     if not isinstance(payload, dict):
