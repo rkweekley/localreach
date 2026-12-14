@@ -1393,9 +1393,9 @@ async function viewResearch(v) {
       '<div class="row" style="align-items:flex-end;gap:8px">' +
         '<div class="field" style="flex:1;min-width:240px"><label>Client domain</label>' +
           '<input id="rsUrl" placeholder="buckeyeridgeroofing.com" autocomplete="off" spellcheck="false"></div>' +
-        '<button class="btn" id="rsGo">Research site</button>' +
-        '<button class="btn ghost" id="rsAgent" title="Queues the domain for the Hermes agent, which reads the site with its own tools">Research with the agent</button>' +
-        '<button class="btn ghost" id="rsBatch">Research all with sites</button>' +
+        '<button class="btn" id="rsGo">Research now <span style="font-weight:400;opacity:.75">· one page, instant</span></button>' +
+        '<button class="btn ghost" id="rsAgent">Queue for agent <span style="font-weight:400;opacity:.75">· deeper read, about a minute</span></button>' +
+        '<button class="btn ghost" id="rsBatch">Research all <span style="font-weight:400;opacity:.75">· every lead with a website</span></button>' +
       '</div>' +
       '<p class="muted" style="font-size:12.5px;margin:10px 0 0">One page per request, ten second timeout, no crawling. Private and LAN addresses are refused. Research never sends anything. The agent path queues the domain and picks it up within a minute.</p>' +
     '</div></div>' +
@@ -1513,7 +1513,8 @@ async function rsStatus() {
     host.innerHTML = model +
       (s.prospects
         ? '<span class="pill info">' + nfmt(s.researched) + ' of ' + nfmt(s.prospects) + ' leads researched</span>'
-        : '<span class="pill info">no leads yet · ' + nfmt(s.clients) + (s.clients === 1 ? ' client' : ' clients') + '</span>');
+        : '<span class="pill info">no leads yet · ' + nfmt(s.clients) + (s.clients === 1 ? ' client' : ' clients') + '</span>') +
+      '<span class="muted" style="font-size:12px">“templates only” means copy comes from built-in patterns; “model” means a connected AI model writes it.</span>';
   } catch (err) {
     host.innerHTML = '<span class="pill bad">status unavailable</span>';
   }
@@ -2123,7 +2124,16 @@ async function loadOutbox() {
   const host = $("#obTable");
   try {
     const d = await api("/api/messages?" + q({workspace_id: state.ws, limit: 100, direction: $("#obDir").value}));
-    if (!d.results.length) { host.innerHTML = '<div class="empty">Nothing here yet. Enroll leads and run a tick.</div>'; return; }
+    if (!d.results.length) {
+      host.innerHTML = '<div class="empty"><h3>No messages yet</h3>' +
+        '<p class="muted">Messages show up here once a lead is enrolled in a sequence and it sends. ' +
+        'Enroll leads in a sequence to get started.</p>' +
+        '<div class="row" style="justify-content:center;margin-top:14px">' +
+        '<button class="btn sm" data-go="sequences">Open sequences</button>' +
+        '<button class="btn ghost sm" data-go="leads">Go to leads</button></div></div>';
+      host.querySelectorAll("[data-go]").forEach((el) => { el.onclick = () => go(el.dataset.go); });
+      return;
+    }
     host.innerHTML = '<table><thead><tr><th>To</th><th>Message</th><th>Step</th><th>Status</th><th>Created</th></tr></thead><tbody>' +
       d.results.map((m) => '<tr data-mid="' + esc(m.id) + '" style="cursor:pointer">' +
         '<td><div class="strong">' + esc(m.business_name || m.contact_name || m.to_email || "—") + '</div><div class="mono muted" style="font-size:11.5px">' + esc(m.to_email || "no recipient") + "</div></td>" +
