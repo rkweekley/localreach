@@ -165,6 +165,10 @@ case "$schema" in
   *'/api/sequences/{sequence_id}/variants'*) echo "  ok   per-variant report in schema" ;;
   *)                                         echo "  FAIL per-variant report missing from schema"; fail=1 ;;
 esac
+case "$schema" in
+  *'/api/workspaces/{workspace_id}'*) echo "  ok   workspace settings PATCH in schema" ;;
+  *)                                   echo "  FAIL workspace PATCH missing from schema"; fail=1 ;;
+esac
 
 html=$(curl -s --max-time 8 "http://127.0.0.1:$PORT/")
 case "$html" in
@@ -183,6 +187,35 @@ case "$html" in
   *'id="rsCoverage"'*) echo "  ok   SPA coverage block" ;;
   *)                   echo "  FAIL SPA coverage block"; fail=1 ;;
 esac
+# Workspace settings live behind a Settings button in the overview header, and
+# the no-street-number warning must render before Save, not after a failed POST.
+case "$html" in
+  *'id="ovSettings"'*'id="setAddrWarn"'*'addressNeedsNumber'*)
+    echo "  ok   SPA workspace settings modal" ;;
+  *) echo "  FAIL SPA workspace settings modal"; fail=1 ;;
+esac
+
+# Settings edits are only reachable through the API, so the live check creates a
+# workspace and PATCHes it: cap 0 must clamp to 1 and a city-only address must
+# come back as a warning instead of a refusal.
+created=$(curl -s --max-time 8 -X POST -H "Authorization: Bearer $TOKEN" \
+          -H 'Content-Type: application/json' \
+          -d '{"name":"Settings Co","slug":"e2e-settings","physical_address":"Marietta, OH","daily_send_cap":40}' \
+          "http://127.0.0.1:$PORT/api/workspaces")
+ws_id=$(printf '%s' "$created" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+if [ -z "$ws_id" ]; then
+  echo "  FAIL workspace create for settings check: ${created:0:160}"; fail=1
+else
+  patched=$(curl -s --max-time 8 -X PATCH -H "Authorization: Bearer $TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d '{"physical_address":"Marietta, OH","daily_send_cap":0}' \
+            "http://127.0.0.1:$PORT/api/workspaces/$ws_id")
+  case "$patched" in
+    *'"daily_send_cap":1'*'"warnings":["Physical address has no street number'*)
+      echo "  ok   workspace settings PATCH (clamped + warned)" ;;
+    *) echo "  FAIL workspace settings PATCH: ${patched:0:240}"; fail=1 ;;
+  esac
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "e2e: FAIL" >&2

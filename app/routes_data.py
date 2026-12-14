@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from . import deliverability, scoring
-from .compliance import suppressed
+from .compliance import address_warnings, suppressed
 from .config import get_settings
 from .db import connect, new_id, rows, utcnow
 
@@ -42,6 +42,61 @@ def create_workspace(w: WorkspaceIn) -> dict:
         )
         conn.commit()
         return {"id": wid, **w.model_dump(), "existed": False}
+    finally:
+        conn.close()
+
+
+class WorkspacePatch(BaseModel):
+    name: str | None = None
+    physical_address: str | None = None
+    daily_send_cap: int | None = None
+
+
+@router.patch("/workspaces/{workspace_id}")
+def update_workspace(workspace_id: str, body: WorkspacePatch) -> dict:
+    """Edit a workspace's sending identity after creation.
+
+    The address and cap were INSERT-only until now, so a typo in onboarding (or
+    a city-only address) could only be fixed by touching the database by hand.
+    Only fields supplied are changed, the cap is clamped to a floor of 1 so a
+    workspace can never be configured into permanent silence, and a suspicious
+    address comes back as a `warnings` entry rather than a 422 so the operator
+    can save and keep working.
+    """
+    conn = connect()
+    try:
+        found = conn.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
+        if not found:
+            raise HTTPException(404, "workspace not found")
+        updates: dict[str, Any] = {}
+        if body.name is not None:
+            name = body.name.strip()
+            if not name:
+                raise HTTPException(422, "name cannot be empty")
+            updates["name"] = name
+        if body.physical_address is not None:
+            addr = body.physical_address.strip()
+            if not addr:
+                raise HTTPException(422, "physical_address cannot be empty")
+            updates["physical_address"] = addr
+        clamped = False
+        if body.daily_send_cap is not None:
+            cap = int(body.daily_send_cap)
+            if cap < 1:
+                cap = 1
+                clamped = True
+            updates["daily_send_cap"] = cap
+        if updates:
+            sets = ", ".join(f"{col} = ?" for col in updates)
+            conn.execute(
+                f"UPDATE workspaces SET {sets} WHERE id = ?",
+                (*updates.values(), workspace_id),
+            )
+            conn.commit()
+        out = dict(conn.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone())
+        out["warnings"] = address_warnings(out["physical_address"])
+        out["clamped"] = clamped
+        return out
     finally:
         conn.close()
 

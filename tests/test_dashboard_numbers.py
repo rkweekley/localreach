@@ -51,6 +51,10 @@ def _cleanup():
 
         purge("tasks", "workspace_id", _TRACK["ws"])
         purge("tasks", "enrollment_id", _TRACK["enr"])
+        # messages.enrollment_id has no ON DELETE CASCADE, so a message written
+        # by a worker tick blocks deleting its enrollment and fails the teardown.
+        purge("messages", "enrollment_id", _TRACK["enr"])
+        purge("messages", "workspace_id", _TRACK["ws"])
         purge("enrollments", "id", _TRACK["enr"])
         purge("sequence_steps", "sequence_id", _TRACK["seq"])
         purge("sequences", "id", _TRACK["seq"])
