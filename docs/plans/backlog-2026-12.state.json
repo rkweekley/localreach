@@ -93,5 +93,60 @@
     "number": 20,
     "title": "Enforce workspace scoping on every data route",
     "url": "https://github.com/rkweekley/localreach/issues/20"
+  },
+  "LR-20": {
+    "number": 42,
+    "title": "CSV export formula guard omits the minus prefix",
+    "url": "https://github.com/rkweekley/localreach/issues/42"
+  },
+  "LR-21": {
+    "number": 46,
+    "title": "Workspace settings: edit send cap and footer address after creation",
+    "url": "https://github.com/rkweekley/localreach/issues/46"
+  },
+  "LR-22": {
+    "number": 47,
+    "title": "Empty states and onboarding guidance in plain language",
+    "url": "https://github.com/rkweekley/localreach/issues/47"
+  },
+  "LR-23": {
+    "number": 48,
+    "title": "Sequence detail: per-step sent/reply counts and readable step labels",
+    "url": "https://github.com/rkweekley/localreach/issues/48"
+  },
+  "LR-24": {
+    "number": 49,
+    "title": "Replace raw merge tokens in explainer copy",
+    "url": "https://github.com/rkweekley/localreach/issues/49"
+  },
+  "LR-25": {
+    "number": 43,
+    "title": "Branded white-label client report (PDF/portal)",
+    "url": "https://github.com/rkweekley/localreach/issues/43"
+  },
+  "LR-26": {
+    "number": 44,
+    "title": "Vertical playbooks for Cyberal buyer verticals",
+    "url": "https://github.com/rkweekley/localreach/issues/44"
+  },
+  "LR-27": {
+    "number": 45,
+    "title": "UI parity for API-only surfaces",
+    "url": "https://github.com/rkweekley/localreach/issues/45"
+  },
+  "LR-28": {
+    "number": 40,
+    "title": "Preserve suppression scope/note on conflict (complaint must escalate to global)",
+    "url": "https://github.com/rkweekley/localreach/issues/40"
+  },
+  "LR-29": {
+    "number": 41,
+    "title": "Never attribute unmatched webhook email to the first workspace",
+    "url": "https://github.com/rkweekley/localreach/issues/41"
+  },
+  "LR-30": {
+    "number": 39,
+    "title": "Apply the SSRF guard to every fetch path",
+    "url": "https://github.com/rkweekley/localreach/issues/39"
   }
 }
