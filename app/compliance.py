@@ -197,7 +197,10 @@ def add_suppression(workspace_id: str, email: str, reason: str, scope: str = "wo
         conn.execute(
             """INSERT INTO suppressions (id, workspace_id, email, domain, reason, scope, note, created_at)
                VALUES (?,?,?,?,?,?,?,?)
-               ON CONFLICT (workspace_id, email) DO UPDATE SET reason = excluded.reason""",
+               ON CONFLICT (workspace_id, email) DO UPDATE SET
+                 reason = excluded.reason,
+                 scope = CASE WHEN excluded.scope = 'global' THEN 'global' ELSE suppressions.scope END,
+                 note = COALESCE(excluded.note, suppressions.note)""",
             (os.urandom(8).hex(), workspace_id, email.lower(), domain_of(email), reason, scope, note, utcnow()),
         )
         if own:
