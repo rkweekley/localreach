@@ -164,7 +164,7 @@
   .toasts{position:fixed;right:16px;bottom:16px;display:grid;gap:8px;z-index:60;max-width:360px}
   .toast{background:var(--panel-2);border:1px solid var(--line);border-left:3px solid var(--accent);
     padding:10px 12px;border-radius:8px;font-size:13px;box-shadow:0 10px 30px rgba(0,0,0,.4)}
-  .toast.ok{border-left-color:var(--ok)} .toast.bad{border-left-color:var(--bad)}
+  .toast.ok{border-left-color:var(--ok)} .toast.bad{border-left-color:var(--bad)} .toast.warn{border-left-color:var(--warn)}
   pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:12.5px;
     background:#0d121b;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:46vh;overflow:auto}
   .steps{display:grid;gap:10px}
@@ -696,7 +696,8 @@ async function viewOverview(v) {
   v.innerHTML =
     '<div class="h"><div><h2>' + esc(d.workspace.name) + '</h2>' +
       '<p>Daily cap ' + nfmt(d.workspace.daily_send_cap) + ' · footer address ' + esc(d.workspace.physical_address) + '</p></div>' +
-      '<div class="row"><span class="pill ' + (d.dry_run ? "warn" : "ok") + '">' + (d.dry_run ? "dry run" : "live") + '</span></div></div>' +
+      '<div class="row"><span class="pill ' + (d.dry_run ? "warn" : "ok") + '">' + (d.dry_run ? "dry run" : "live") + '</span>' +
+        '<button class="btn ghost sm" id="ovSettings">Settings</button></div></div>' +
     '<div class="grid cards">' +
       card("Leads", nfmt(c.leads), c.clients + (c.clients === 1 ? " client" : " clients"), "leads", {title: "Open every lead"}) +
       card("Contacts", nfmt(c.contacts), nfmt(c.contacts_with_email) + " with an email", "leads", {bucket: "sendable", title: "Leads you can actually email"}) +
@@ -753,6 +754,7 @@ async function viewOverview(v) {
     };
     el.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.click(); } };
   });
+  $("#ovSettings").onclick = settingsModal;
   await loadTasks(v);
 }
 
@@ -2163,6 +2165,49 @@ async function newWorkspaceModal() {
   };
 }
 $("#btnNewWs").addEventListener("click", newWorkspaceModal);
+
+/* ---------------- workspace settings ---------------- */
+// The overview shows cap + footer address, both fixed at creation until now.
+// The address warning is shown while typing, before Save, because the whole
+// point is catching "Marietta, OH" before the next sequence sends with it.
+function addressNeedsNumber(v) { return v.trim().length > 0 && !/\d/.test(v); }
+async function settingsModal() {
+  const ws = state.workspaces.find((w) => w.id === state.ws);
+  if (!ws) return toast("Workspace not loaded", "bad");
+  openModal("Workspace settings",
+    '<div class="field"><label>Name</label><input id="setName" value="' + esc(ws.name) + '"></div>' +
+    '<div class="field"><label>Physical address (required in every footer)</label>' +
+      '<input id="setAddr" value="' + esc(ws.physical_address) + '" placeholder="123 Main St, Lowell, OH 45744">' +
+      '<div id="setAddrWarn" style="color:var(--warn);font-size:12px;display:none">' +
+        'This address has no street number. CAN-SPAM footers need a deliverable postal address.</div></div>' +
+    '<div class="field"><label>Daily send cap</label><input id="setCap" type="number" value="' +
+      esc(ws.daily_send_cap) + '" min="1" max="500"></div>' +
+    '<div class="err" id="setErr"></div>',
+    '<button class="btn ghost sm" data-close>Cancel</button><button class="btn sm" id="setGo">Save</button>');
+  const addr = $("#setAddr"), warn = $("#setAddrWarn");
+  const checkAddr = () => { warn.style.display = addressNeedsNumber(addr.value) ? "block" : "none"; };
+  addr.addEventListener("input", checkAddr);
+  checkAddr();
+  $("#setGo").onclick = async () => {
+    try {
+      const patch = {};
+      const name = $("#setName").value.trim();
+      const address = addr.value.trim();
+      const capRaw = Number($("#setCap").value);
+      const cap = Number.isFinite(capRaw) ? Math.max(1, Math.trunc(capRaw)) : Number(ws.daily_send_cap);
+      if (name !== ws.name) patch.name = name;
+      if (address !== ws.physical_address) patch.physical_address = address;
+      if (cap !== Number(ws.daily_send_cap)) patch.daily_send_cap = cap;
+      if (!Object.keys(patch).length) { closeModal(); return; }
+      const w = await api("/api/workspaces/" + encodeURIComponent(ws.id),
+        {method: "PATCH", body: JSON.stringify(patch)});
+      closeModal();
+      if (w.warnings && w.warnings.length) toast(w.warnings[0], "warn");
+      else toast("Workspace settings saved", "ok");
+      await boot(true);
+    } catch (err) { $("#setErr").textContent = err.message; }
+  };
+}
 
 /* ---------------- start ---------------- */
 if (store.token) { boot().catch((e) => lock(e.message === "unauthorized" ? "Token rejected." : e.message)); }

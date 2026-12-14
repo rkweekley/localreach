@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 from dataclasses import dataclass
 
 from . import sending
@@ -77,6 +78,22 @@ def verify_token(workspace_id: str, email: str, token: str) -> bool:
 
 def domain_of(email: str) -> str:
     return email.rsplit("@", 1)[-1].lower() if "@" in email else ""
+
+
+def address_warnings(address: str) -> list[str]:
+    """Non-blocking CAN-SPAM checks for a workspace's physical address.
+
+    A city-only value like "Marietta, OH" passes NOT NULL and every email ships
+    with a footer no recipient could mail a removal request to. The rule here is
+    deliberately a warning, not a refusal: the operator may still be typing, and
+    a missing digit is the cheapest honest signal that no street number exists.
+    """
+    if re.search(r"\d", address or ""):
+        return []
+    return [
+        "Physical address has no street number - CAN-SPAM footers need a "
+        "deliverable postal address (e.g. 123 Main St, Lowell, OH 45744)."
+    ]
 
 
 def is_role_address(email: str) -> bool:
