@@ -313,9 +313,60 @@ def list_sequences(workspace_id: str | None = None) -> list[dict]:
         conn.close()
 
 
+_STEP_NOT_SENT_STATUSES = ("failed", "unconfigured")
+
+
+def step_counts(conn, sequence_id: str) -> dict[int, dict]:
+    """Per-step sent / replies pulled from the messages the step produced.
+
+    Attribution mirrors `schedule.variant_arms` so the detail view and the
+    per-variant report can never disagree about what counts as a send or a
+    reply:
+
+      * sent — outbound message rows on an enrollment of this sequence, grouped
+        by the step order that produced them, minus the ones the provider
+        refused (`failed`, `unconfigured` never reached an inbox).
+
+      * replies — inbound messages carry no `enrollment_id` or `step_order`
+        (the webhook links them to a contact, not to a send), so a reply is
+        matched to the send it answers: same contact, received at or after that
+        send, one reply per send (EXISTS per send).
+
+    Steps with no sends return sent=0 / replies=0; the caller reports the rate
+    as None rather than a misleading 0%.
+    """
+    not_sent = ",".join("?" * len(_STEP_NOT_SENT_STATUSES))
+    out: dict[int, dict] = {}
+    for r in rows(conn.execute(
+        f"""SELECT m.step_order AS step_order,
+                   COUNT(*) AS sent,
+                   SUM(CASE WHEN EXISTS (
+                         SELECT 1 FROM messages rb
+                          WHERE rb.direction = 'inbound'
+                            AND rb.contact_id = m.contact_id
+                            AND COALESCE(rb.received_at, rb.created_at)
+                                >= COALESCE(m.sent_at, m.created_at)
+                       ) THEN 1 ELSE 0 END) AS replies
+              FROM messages m JOIN enrollments e ON e.id = m.enrollment_id
+             WHERE e.sequence_id = ? AND m.direction = 'outbound'
+               AND m.step_order IS NOT NULL
+               AND COALESCE(m.provider_status, '') NOT IN ({not_sent})
+             GROUP BY m.step_order""",
+        (sequence_id, *_STEP_NOT_SENT_STATUSES),
+    )):
+        out[int(r["step_order"])] = {
+            "sent": int(r["sent"] or 0),
+            "replies": int(r["replies"] or 0),
+        }
+    return out
+
+
 @router.get("/sequences/{sequence_id}/detail")
 def sequence_detail(sequence_id: str) -> dict:
-    """Steps plus enrollment counts. `/stats` stays the send-metrics endpoint."""
+    """Steps with per-step sent/reply/rate, plus enrollment counts.
+
+    `/stats` stays the sequence-total endpoint; this is the human-facing read.
+    """
     conn = connect()
     try:
         seq = conn.execute("SELECT * FROM sequences WHERE id = ?", (sequence_id,)).fetchone()
@@ -326,6 +377,15 @@ def sequence_detail(sequence_id: str) -> dict:
                FROM sequence_steps WHERE sequence_id = ? AND variant_of IS NULL
                ORDER BY step_order""", (sequence_id,),
         ))
+        counts = step_counts(conn, sequence_id)
+        for st in steps:
+            c = counts.get(int(st["step_order"]), {})
+            sent = c.get("sent", 0)
+            replies = c.get("replies", 0)
+            st["sent"] = sent
+            st["replies"] = replies
+            # No sends means no rate: None is "not sent yet", not 0%.
+            st["reply_rate"] = round(replies / sent, 4) if sent else None
         statuses = rows(conn.execute(
             "SELECT status, COUNT(*) AS n FROM enrollments WHERE sequence_id = ? GROUP BY status",
             (sequence_id,),
