@@ -141,6 +141,8 @@
   tbody tr:hover{background:#131a26}
   .muted{color:var(--muted)}
   .mono{font-family:var(--mono);font-size:12px}
+  code{font-family:var(--mono);font-size:12px;background:#0d121b;border:1px solid var(--line);
+    border-radius:4px;padding:1px 4px}
   .strong{font-weight:600}
   .empty{padding:34px 18px;text-align:center;color:var(--muted)}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -1688,7 +1690,7 @@ function rsShowAgentDraft(draft, profile) {
     '<div class="field" style="margin-bottom:10px"><label>Body</label>' +
       '<textarea id="rsBody" rows="14" style="width:100%;font-family:inherit">' + esc(draft.body || '') + '</textarea></div>' +
     (draft.grounded_on ? '<p class="muted" style="font-size:12.5px">Citing: ' + esc(draft.grounded_on) + '</p>' : '') +
-    '<p class="muted" style="font-size:12.5px">This is ' + esc(client) + '\u2019s own template for a prospect they have not met, not an email to ' + esc(client) + '. It backs up any lead that arrives without a per-lead first touch, so {{business_name}} and {{city}} fill in at send time.</p>',
+    '<p class="muted" style="font-size:12.5px">This is ' + esc(client) + '\u2019s own template for a prospect they have not met, not an email to ' + esc(client) + '. It backs up any lead that arrives without a per-lead first touch, so the business name and city fill in at send time.</p>',
     '<div class="row">' + pill('agent written', 'ok') + pill(words + ' words', 'info') + '<div class="spacer"></div>' +
       '<button class="btn ghost sm" id="rsCopy">Copy</button>' +
       '<button class="btn sm" id="rsClose">Done</button></div>');
@@ -2091,7 +2093,10 @@ function newSequenceModal() {
       step(2, "{{business_name}} site — one idea", "Hi {{first_name}},\n\nFollowing up with one concrete idea for {{business_name}}: {{ai_snippet}}\n\nWant me to send the two-page version?\n\n{{sender_name}}", 3) +
       step(3, "Closing the loop", "Hi {{first_name}},\n\nI'll stop here so I'm not cluttering your inbox. If a better site becomes a priority, reply and I'll pick it back up.\n\n{{sender_name}}", 4) +
     "</div>" +
-    '<p class="muted" style="font-size:12px">Variables: {{business_name}} {{first_name}} {{city}} {{category}} {{observed_detail}} {{ai_snippet}} {{sender_name}}. Unsubscribe footer and physical address are appended automatically.</p>' +
+    '<p class="muted" style="font-size:12px">Variables: ' +
+      '<code>{{business_name}}</code> <code>{{first_name}}</code> <code>{{city}}</code> ' +
+      '<code>{{category}}</code> <code>{{observed_detail}}</code> <code>{{ai_snippet}}</code> ' +
+      '<code>{{sender_name}}</code>. Unsubscribe footer and physical address are appended automatically.</p>' +
     '<div class="err" id="seqErr"></div>',
     '<button class="btn ghost sm" data-close>Cancel</button><button class="btn sm" id="doSeq">Create sequence</button>');
   $("#doSeq").onclick = async () => {
@@ -2194,7 +2199,7 @@ async function viewVoice(v) {
   let profile = null;
   if (pid) { try { profile = await api("/api/ai-profiles/" + encodeURIComponent(pid)); } catch { store.profile = ""; } }
   v.innerHTML =
-    '<div class="h"><div><h2>Voice</h2><p>The AI profile behind {{ai_snippet}}. Readiness grows as you feed it real material.</p></div></div>' +
+    '<div class="h"><div><h2>Voice</h2><p>The AI profile is the writer\u2019s briefing: your offer, who you sell to, your tone, and proof points from real work. It shapes the snippets drafted for each prospect, and readiness grows as you feed it real material.</p></div></div>' +
     (profile ? profileCard(profile) : '<div class="panel"><div class="panel-h"><h3>Create a profile</h3></div><div class="panel-b">' +
       '<div class="field"><label>Name</label><input id="vName" value="Cyberal — IT &amp; web"></div>' +
       '<div class="field"><label>Offer</label><textarea id="vOffer" style="min-height:64px">Flat-rate IT support and websites for small businesses in Ohio. Free proof of concept, then a yearly site fee.</textarea></div>' +
