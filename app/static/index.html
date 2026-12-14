@@ -238,6 +238,10 @@
       <button data-view="outbox"><span class="ico">✉</span> Outbox</button>
       <button data-view="voice"><span class="ico">✎</span> Voice</button>
       <button data-view="report"><span class="ico">▤</span> Report</button>
+      <button data-view="lists"><span class="ico">☰</span> Lists</button>
+      <button data-view="suppressions"><span class="ico">⊘</span> Suppressions</button>
+      <button data-view="scope"><span class="ico">◎</span> Scope</button>
+      <button data-view="profiles"><span class="ico">✎</span> Profiles</button>
     </nav>
     <div class="rail-foot">
       <div id="footSender">—</div>
@@ -294,7 +298,7 @@ const state = {
   inbox: { intent: "", unread: false, unreadTotal: 0 },
 };
 
-const VIEWS = ["overview", "inbox", "leads", "research", "sequences", "outbox", "voice", "report"];
+const VIEWS = ["overview", "inbox", "leads", "research", "sequences", "outbox", "voice", "report", "lists", "suppressions", "scope", "profiles"];
 
 /* ---------------- transport ---------------- */
 async function api(path, opts = {}) {
@@ -476,6 +480,10 @@ async function render() {
     else if (state.view === "sequences") await viewSequences(v);
     else if (state.view === "outbox") await viewOutbox(v);
     else if (state.view === "voice") await viewVoice(v);
+    else if (state.view === "lists") await viewLists(v);
+    else if (state.view === "suppressions") await viewSuppressions(v);
+    else if (state.view === "scope") await viewScope(v);
+    else if (state.view === "profiles") await viewProfiles(v);
   } catch (err) {
     v.innerHTML = '<div class="panel"><div class="empty">Could not load this view: ' + esc(err.message) + "</div></div>";
   }
@@ -2206,6 +2214,285 @@ async function messageModal(id) {
       "<pre>" + esc(m.body || "(no body)") + "</pre>",
       '<button class="btn ghost sm" data-close>Close</button>');
   } catch (err) { toast(err.message, "bad"); }
+}
+
+/* ---------------- lists ---------------- */
+async function viewLists(v) {
+  v.innerHTML =
+    '<div class="h"><div><h2>Lists</h2><p>Saved groups of leads. Create a list here, add members from Leads, then filter the Leads view by list.</p></div></div>' +
+    '<div class="panel"><div class="panel-h"><h3>New list</h3></div><div class="panel-b">' +
+      '<div class="row"><input id="newListName" placeholder="e.g. Columbus roofers — tier A" style="flex:1">' +
+      '<button class="btn sm" id="newListCreate">Create list</button></div></div></div>' +
+    '<div class="panel"><div class="panel-h"><h3>Saved lists</h3></div><div id="listsBody" class="panel-b"><div class="empty">Loading…</div></div></div>';
+  $("#newListCreate").onclick = async () => {
+    const name = $("#newListName").value.trim();
+    if (!name) return toast("Name is required", "bad");
+    try {
+      await api("/api/lists", {method: "POST", body: JSON.stringify({workspace_id: state.ws, name, business_ids: []})});
+      toast("List created", "ok");
+      render();
+    } catch (err) { toast(err.message, "bad"); }
+  };
+  await loadListManager();
+}
+
+async function loadListManager() {
+  const host = $("#listsBody");
+  if (!host) return;
+  let lists;
+  try { lists = await api("/api/lists?" + q({workspace_id: state.ws})); }
+  catch (err) { host.innerHTML = '<div class="empty">' + esc(err.message) + "</div>"; return; }
+  if (!lists.length) {
+    host.innerHTML = '<div class="empty">No saved lists yet. Create one above or select leads and use “Save as list”.</div>';
+    return;
+  }
+  host.innerHTML = '<table><thead><tr><th>Name</th><th>Members</th><th>Created</th><th></th></tr></thead><tbody>' +
+    lists.map((l) => '<tr><td class="strong">' + esc(l.name) + "</td><td>" + esc(String(l.members ?? 0)) + "</td>" +
+      '<td class="muted">' + esc(dt(l.created_at)) + "</td><td>" +
+      '<button class="btn ghost sm" data-open-list="' + esc(l.id) + '">Open</button> ' +
+      '<button class="btn ghost sm" data-del-list="' + esc(l.id) + '">Delete</button></td></tr>').join("") +
+    "</tbody></table>";
+  host.querySelectorAll("[data-open-list]").forEach((b) => b.onclick = () => openListManager(b.dataset.openList));
+  host.querySelectorAll("[data-del-list]").forEach((b) => b.onclick = async () => {
+    if (!confirm("Delete this list?")) return;
+    b.disabled = true;
+    try {
+      await api("/api/lists/" + encodeURIComponent(b.dataset.delList) + "?" + q({workspace_id: state.ws}), {method: "DELETE"});
+      toast("List deleted", "ok");
+      await loadListManager();
+    } catch (err) { toast(err.message, "bad"); b.disabled = false; }
+  });
+}
+
+async function openListManager(id) {
+  let lst;
+  try { lst = await api("/api/lists/" + encodeURIComponent(id)); }
+  catch (err) { return toast(err.message, "bad"); }
+  const members = lst.members || [];
+  openModal("List: " + lst.name,
+    '<table><thead><tr><th>Business</th><th>Category</th><th>City</th><th>Email</th><th></th></tr></thead><tbody>' +
+    (members.length ? members.map((m) => '<tr><td><div class="strong">' + esc(m.name || "—") + "</div>" +
+        '<div class="mono muted" style="font-size:11px">' + esc(m.id) + "</div></td>" +
+      "<td>" + esc(m.category || "—") + "</td><td>" + esc(m.city || "—") + "</td>" +
+      '<td class="mono">' + esc(m.email || "—") + "</td>" +
+      '<td><button class="btn ghost sm" data-rm-member="' + esc(m.id) + '">Remove</button></td></tr>').join("")
+      : '<tr><td colspan="5" class="muted">No members yet. Add business ids below or save a selection from Leads.</td></tr>') +
+    "</tbody></table>" +
+    '<div class="field" style="margin-top:12px"><label>Add business ids (comma separated)</label>' +
+      '<div class="row"><input id="addMemberIds" placeholder="business id, business id" style="flex:1">' +
+      '<button class="btn sm" id="addMemberBtn">Add</button></div></div>',
+    '<button class="btn ghost sm" data-close>Close</button>');
+  $("#addMemberBtn").onclick = async () => {
+    const ids = $("#addMemberIds").value.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+    if (!ids.length) return toast("Enter at least one business id", "bad");
+    try {
+      const r = await api("/api/lists/" + encodeURIComponent(id) + "/members", {method: "POST", body: JSON.stringify(ids)});
+      toast("Added " + (r.added ?? 0) + " member(s)", "ok");
+      closeModal();
+      openListManager(id);
+    } catch (err) { toast(err.message, "bad"); }
+  };
+  $("#modalCard").querySelectorAll("[data-rm-member]").forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    try {
+      await api("/api/lists/" + encodeURIComponent(id) + "/members/" + encodeURIComponent(b.dataset.rmMember) + "?" + q({workspace_id: state.ws}), {method: "DELETE"});
+      toast("Member removed", "ok");
+      closeModal();
+      openListManager(id);
+    } catch (err) { toast(err.message, "bad"); b.disabled = false; }
+  });
+}
+
+/* ---------------- suppressions ---------------- */
+async function viewSuppressions(v) {
+  v.innerHTML =
+    '<div class="h"><div><h2>Suppressions</h2><p>Addresses and domains that must never be contacted. Add one manually or remove a manual entry; unsubscribes and complaints land here automatically.</p></div></div>' +
+    '<div class="panel"><div class="panel-h"><h3>Add suppression</h3></div><div class="panel-b">' +
+      '<div class="row" style="flex-wrap:wrap">' +
+        '<input id="supEmail" placeholder="email@example.com" style="flex:1;min-width:180px">' +
+        '<select id="supScope" style="width:auto"><option value="workspace">This workspace</option><option value="domain">Whole domain</option><option value="global">Global</option></select>' +
+        '<select id="supReason" style="width:auto"><option value="manual">Manual</option><option value="legal">Legal</option><option value="unsubscribed">Unsubscribed</option><option value="complained">Complained</option><option value="hard_bounce">Hard bounce</option></select>' +
+        '<input id="supNote" placeholder="Note (optional)" style="flex:1;min-width:140px">' +
+        '<button class="btn sm" id="supAdd">Add</button></div></div></div>' +
+    '<div class="panel"><div class="panel-h"><h3>Suppressed</h3></div><div id="supBody" class="panel-b"><div class="empty">Loading…</div></div></div>';
+  $("#supAdd").onclick = async () => {
+    const email = $("#supEmail").value.trim();
+    if (!email) return toast("Email is required", "bad");
+    try {
+      await api("/api/suppressions", {method: "POST", body: JSON.stringify({
+        workspace_id: state.ws, email, scope: $("#supScope").value,
+        reason: $("#supReason").value, note: $("#supNote").value.trim() || null})});
+      toast("Suppression added", "ok");
+      await loadSuppressionManager();
+      $("#supEmail").value = ""; $("#supNote").value = "";
+    } catch (err) { toast(err.message, "bad"); }
+  };
+  await loadSuppressionManager();
+}
+
+async function loadSuppressionManager() {
+  const host = $("#supBody");
+  if (!host) return;
+  let items;
+  try { items = await api("/api/suppressions?" + q({workspace_id: state.ws})); }
+  catch (err) { host.innerHTML = '<div class="empty">' + esc(err.message) + "</div>"; return; }
+  if (!items.length) {
+    host.innerHTML = '<div class="empty">Nobody has opted out of this workspace.</div>';
+    return;
+  }
+  host.innerHTML = '<table><thead><tr><th>Address</th><th>Domain</th><th>Scope</th><th>Reason</th><th>Note</th><th>When</th><th></th></tr></thead><tbody>' +
+    items.map((s) => "<tr><td class=\"mono\">" + esc(s.email || s.domain || "—") + "</td>" +
+      "<td>" + esc(s.domain || "—") + "</td><td>" + esc(s.scope || "workspace") + "</td>" +
+      "<td>" + esc(s.reason || "—") + "</td><td class=\"muted\">" + esc(s.note || "") + "</td>" +
+      '<td class="muted">' + esc(dt(s.created_at)) + "</td>" +
+      '<td><button class="btn ghost sm" data-rm-sup="' + esc(s.id) + '">Remove</button></td></tr>').join("") +
+    "</tbody></table>";
+  host.querySelectorAll("[data-rm-sup]").forEach((b) => b.onclick = async () => {
+    if (!confirm("Remove this suppression?")) return;
+    b.disabled = true;
+    try {
+      await api("/api/suppressions/" + encodeURIComponent(b.dataset.rmSup) + "?" + q({workspace_id: state.ws}), {method: "DELETE"});
+      toast("Suppression removed", "ok");
+      await loadSuppressionManager();
+    } catch (err) { toast(err.message, "bad"); b.disabled = false; }
+  });
+}
+
+/* ---------------- campaign scope ---------------- */
+async function viewScope(v) {
+  let opts, data;
+  try {
+    opts = await api("/api/discovery/scope-options");
+    data = await api("/api/discovery/campaigns");
+  } catch (err) {
+    v.innerHTML = '<div class="h"><div><h2>Campaign scope</h2></div></div><div class="panel"><div class="empty">' + esc(err.message) + "</div></div>";
+    return;
+  }
+  const campaigns = data.campaigns || [];
+  if (!campaigns.length) {
+    v.innerHTML = '<div class="h"><div><h2>Campaign scope</h2><p>No discovery campaigns yet. Create one via the API, then edit its search area here.</p></div></div>' +
+      '<div class="panel"><div class="empty">No campaigns to edit.</div></div>';
+    return;
+  }
+  const kinds = opts.kinds || [];
+  const radii = opts.radii || [];
+  const states = opts.states || [];
+  v.innerHTML =
+    '<div class="h"><div><h2>Campaign scope</h2><p>Change the geography, radius and label for a discovery campaign. Values come from the server so they match validation.</p></div></div>' +
+    '<div class="panel"><div class="panel-h"><h3>Edit search area</h3></div><div class="panel-b">' +
+      '<div class="field"><label>Campaign</label><select id="scCampaign">' +
+        campaigns.map((c) => '<option value="' + esc(c.id) + '">' + esc(c.name) + " · " + esc(c.status) + "</option>").join("") +
+      "</select></div>" +
+      '<div class="field"><label>Scope kind</label><select id="scKind">' +
+        kinds.map((k) => '<option value="' + esc(k.key) + '">' + esc(k.label) + "</option>").join("") +
+      "</select></div>" +
+      '<div class="field"><label>Value</label><input id="scValue" placeholder="e.g. Columbus, OH"></div>' +
+      '<div class="field"><label>States (for multi-state scope)</label><select id="scStates" multiple size="6">' +
+        states.map((s) => '<option value="' + esc(s) + '">' + esc(s) + "</option>").join("") +
+      "</select></div>" +
+      '<div class="row"><div class="field" style="flex:1"><label>Radius (miles)</label><select id="scRadius">' +
+        radii.map((r) => '<option value="' + esc(r) + '">' + esc(r) + "</option>").join("") +
+      "</select></div>" +
+        '<div class="field" style="flex:1"><label>Label (optional)</label><input id="scLabel" placeholder="Human label for reports"></div></div>' +
+      '<div class="row"><div class="field" style="flex:1"><label>Latitude (point only)</label><input id="scLat" placeholder="40.0"></div>' +
+        '<div class="field" style="flex:1"><label>Longitude (point only)</label><input id="scLng" placeholder="-82.9"></div></div>' +
+      '<div class="field"><label>Polygon JSON (optional)</label><textarea id="scPolygon" placeholder="[[lat,lng],[lat,lng],...]" style="min-height:60px"></textarea></div>' +
+      '<div class="row"><button class="btn sm" id="scSave">Save scope</button>' +
+        '<button class="btn ghost sm" id="scPreview">Preview</button></div>' +
+      '<div class="muted" id="scResult" style="margin-top:10px"></div></div></div>';
+  const fill = () => {
+    const c = campaigns.find((x) => x.id === $("#scCampaign").value);
+    const s = (c && c.scope) || {};
+    if ($("#scKind").querySelector('option[value="' + (s.kind || "city") + '"]')) $("#scKind").value = s.kind || "city";
+    $("#scValue").value = s.value || "";
+    $("#scRadius").value = String(s.radius_mi ?? c?.radius_mi ?? radii[0] ?? 25);
+    $("#scLabel").value = s.label || "";
+    $("#scLat").value = s.lat ?? "";
+    $("#scLng").value = s.lng ?? "";
+    $("#scPolygon").value = s.polygon ? JSON.stringify(s.polygon) : "";
+    [...$("#scStates").options].forEach((o) => { o.selected = Array.isArray(s.states) && s.states.includes(o.value); });
+    $("#scResult").textContent = c ? "Current: " + (s.label || s.value || s.kind || "") : "";
+  };
+  const readScope = () => {
+    const kind = $("#scKind").value;
+    const scope = {kind, value: $("#scValue").value.trim(), radius_mi: Number($("#scRadius").value),
+      states: [...$("#scStates").selectedOptions].map((o) => o.value)};
+    if ($("#scLabel").value.trim()) scope.label = $("#scLabel").value.trim();
+    if ($("#scLat").value.trim() !== "") scope.lat = Number($("#scLat").value);
+    if ($("#scLng").value.trim() !== "") scope.lng = Number($("#scLng").value);
+    if ($("#scPolygon").value.trim()) {
+      try { scope.polygon = JSON.parse($("#scPolygon").value); }
+      catch { toast("Polygon must be valid JSON", "bad"); return null; }
+    }
+    return scope;
+  };
+  $("#scCampaign").onchange = fill;
+  fill();
+  $("#scPreview").onclick = async () => {
+    const scope = readScope();
+    if (!scope) return;
+    try {
+      const r = await api("/api/discovery/scope-preview", {method: "POST", body: JSON.stringify(scope)});
+      $("#scResult").textContent = (r.ok ? "Resolved: " : "Not resolved: ") + (r.summary || "") + (r.caveats && r.caveats.length ? " — " + r.caveats.join(" ") : "");
+    } catch (err) { $("#scResult").textContent = err.message; }
+  };
+  $("#scSave").onclick = async () => {
+    const scope = readScope();
+    if (!scope) return;
+    const cid = $("#scCampaign").value;
+    try {
+      await api("/api/discovery/campaigns/" + encodeURIComponent(cid), {method: "PATCH", body: JSON.stringify({scope})});
+      toast("Scope saved", "ok");
+      render();
+    } catch (err) { toast(err.message, "bad"); }
+  };
+}
+
+/* ---------------- ai profiles ---------------- */
+async function viewProfiles(v) {
+  v.innerHTML =
+    '<div class="h"><div><h2>AI profiles</h2><p>Writer briefings for the Voice view. Pick which profile is active, add material in Voice, or remove a profile you no longer need.</p></div></div>' +
+    '<div class="panel"><div class="panel-h"><h3>Profiles</h3><div class="spacer"></div>' +
+      '<button class="btn ghost sm" id="profNew">New profile in Voice</button></div>' +
+      '<div id="profilesBody" class="panel-b"><div class="empty">Loading…</div></div></div>';
+  $("#profNew").onclick = () => { store.profile = ""; go("voice"); };
+  await loadProfilesManager();
+}
+
+async function loadProfilesManager() {
+  const host = $("#profilesBody");
+  if (!host) return;
+  let items;
+  try { items = await api("/api/ai-profiles?" + q({workspace_id: state.ws})); }
+  catch (err) { host.innerHTML = '<div class="empty">' + esc(err.message) + "</div>"; return; }
+  if (!items.length) {
+    host.innerHTML = '<div class="empty">No AI profiles yet. Create one in Voice to start drafting in your own voice.</div>';
+    return;
+  }
+  host.innerHTML = '<table><thead><tr><th>Name</th><th>Offer</th><th>Readiness</th><th>Corpus</th><th>Updated</th><th></th></tr></thead><tbody>' +
+    items.map((p) => "<tr><td><div class=\"strong\">" + esc(p.name) + "</div>" +
+        (p.id === store.profile ? '<span class="pill ok">active</span>' : "") + "</td>" +
+      '<td class="muted">' + esc((p.offer || "—").slice(0, 90)) + "</td>" +
+      '<td><span class="pill ' + (p.readiness >= 60 ? "ok" : "warn") + '">' + esc(String(p.readiness ?? 0)) + "% ready</span></td>" +
+      "<td>" + esc(String(p.corpus_chars ?? 0)) + " chars</td>" +
+      '<td class="muted">' + esc(dt(p.updated_at || p.created_at)) + "</td><td>" +
+      '<button class="btn ghost sm" data-use-prof="' + esc(p.id) + '">Use</button> ' +
+      '<button class="btn ghost sm" data-del-prof="' + esc(p.id) + '">Delete</button></td></tr>').join("") +
+    "</tbody></table>";
+  host.querySelectorAll("[data-use-prof]").forEach((b) => b.onclick = () => {
+    store.profile = b.dataset.useProf;
+    go("voice");
+  });
+  host.querySelectorAll("[data-del-prof]").forEach((b) => b.onclick = async () => {
+    if (!confirm("Delete this profile and its training material?")) return;
+    b.disabled = true;
+    try {
+      await api("/api/ai-profiles/" + encodeURIComponent(b.dataset.delProf), {method: "DELETE"});
+      if (store.profile === b.dataset.delProf) store.profile = "";
+      toast("Profile deleted", "ok");
+      await loadProfilesManager();
+    } catch (err) { toast(err.message, "bad"); b.disabled = false; }
+  });
 }
 
 /* ---------------- voice ---------------- */
