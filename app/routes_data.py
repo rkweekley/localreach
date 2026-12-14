@@ -519,6 +519,38 @@ def add_members(list_id: str, business_ids: list[str]) -> dict:
         conn.close()
 
 
+@router.delete("/lists/{list_id}")
+def delete_list(list_id: str, workspace_id: str) -> dict:
+    conn = connect()
+    try:
+        if not conn.execute("SELECT 1 FROM lists WHERE id = ? AND workspace_id = ?",
+                            (list_id, workspace_id)).fetchone():
+            raise HTTPException(404, "list not found")
+        conn.execute("DELETE FROM list_members WHERE list_id = ?", (list_id,))
+        conn.execute("DELETE FROM lists WHERE id = ?", (list_id,))
+        conn.commit()
+        return {"deleted": list_id}
+    finally:
+        conn.close()
+
+
+@router.delete("/lists/{list_id}/members/{business_id}")
+def remove_member(list_id: str, business_id: str, workspace_id: str) -> dict:
+    conn = connect()
+    try:
+        if not conn.execute("SELECT 1 FROM lists WHERE id = ? AND workspace_id = ?",
+                            (list_id, workspace_id)).fetchone():
+            raise HTTPException(404, "list not found")
+        cur = conn.execute("DELETE FROM list_members WHERE list_id = ? AND business_id = ?",
+                           (list_id, business_id))
+        conn.commit()
+        if not cur.rowcount:
+            raise HTTPException(404, "member not found")
+        return {"removed": business_id}
+    finally:
+        conn.close()
+
+
 @router.get("/lists/{list_id}")
 def get_list(list_id: str) -> dict:
     conn = connect()

@@ -157,6 +157,55 @@ def list_suppressions(workspace_id: str) -> list[dict]:
         conn.close()
 
 
+class SuppressionIn(BaseModel):
+    workspace_id: str
+    email: str
+    reason: str = "manual"
+    scope: str = "workspace"
+    note: str | None = None
+
+
+@router.post("/suppressions")
+def create_suppression(body: SuppressionIn) -> dict:
+    """Add an opt-out from the dashboard; the compliance layer owns the escalation rules."""
+    email = body.email.strip().lower()
+    if "@" not in email or email.startswith("@") or email.endswith("@"):
+        raise HTTPException(422, "enter a valid email address")
+    if body.scope not in {"workspace", "domain", "global"}:
+        raise HTTPException(422, "scope must be workspace, domain or global")
+    if body.reason not in {"manual", "legal", "unsubscribed", "complained", "hard_bounce"}:
+        raise HTTPException(422, "unknown suppression reason")
+    compliance.add_suppression(body.workspace_id, email, body.reason, body.scope,
+                               (body.note or "").strip() or None)
+    conn = connect()
+    try:
+        row = conn.execute(
+            """SELECT id, email, domain, reason, scope, note, created_at
+               FROM suppressions WHERE workspace_id = ? AND email = ?""",
+            (body.workspace_id, email),
+        ).fetchone()
+        return dict(row) if row else {}
+    finally:
+        conn.close()
+
+
+@router.delete("/suppressions/{suppression_id}")
+def delete_suppression(suppression_id: str, workspace_id: str) -> dict:
+    """Remove a manual suppression from one workspace, never another tenant's row."""
+    conn = connect()
+    try:
+        cur = conn.execute(
+            "DELETE FROM suppressions WHERE id = ? AND workspace_id = ?",
+            (suppression_id, workspace_id),
+        )
+        conn.commit()
+        if not cur.rowcount:
+            raise HTTPException(404, "suppression not found")
+        return {"deleted": suppression_id}
+    finally:
+        conn.close()
+
+
 @router.get("/events")
 def list_events(workspace_id: str, limit: int = 50) -> list[dict]:
     """Delivery events (delivered / bounced / complained / unsubscribed)."""

@@ -80,6 +80,22 @@ def add_doc(profile_id: str, body: DocIn) -> dict:
         conn.close()
 
 
+@router.get("/ai-profiles")
+def list_profiles(workspace_id: str) -> list[dict]:
+    """Profiles in a workspace so the dashboard can manage them without a known id."""
+    conn = connect()
+    try:
+        return rows(conn.execute(
+            """SELECT id, workspace_id, name, offer, icp, tone, readiness,
+                      corpus_chars, created_at, updated_at
+               FROM ai_profiles WHERE workspace_id = ?
+               ORDER BY updated_at DESC, created_at DESC""",
+            (workspace_id,),
+        ))
+    finally:
+        conn.close()
+
+
 @router.get("/ai-profiles/{profile_id}")
 def get_profile(profile_id: str) -> dict:
     conn = connect()
@@ -90,6 +106,20 @@ def get_profile(profile_id: str) -> dict:
         docs = rows(conn.execute(
             "SELECT id,kind,label,char_count,created_at FROM ai_profile_docs WHERE profile_id = ?", (profile_id,)))
         return {**dict(p), "docs": docs}
+    finally:
+        conn.close()
+
+
+@router.delete("/ai-profiles/{profile_id}")
+def delete_profile(profile_id: str) -> dict:
+    conn = connect()
+    try:
+        if not conn.execute("SELECT 1 FROM ai_profiles WHERE id = ?", (profile_id,)).fetchone():
+            raise HTTPException(404, "profile not found")
+        conn.execute("DELETE FROM ai_profile_docs WHERE profile_id = ?", (profile_id,))
+        conn.execute("DELETE FROM ai_profiles WHERE id = ?", (profile_id,))
+        conn.commit()
+        return {"deleted": profile_id}
     finally:
         conn.close()
 
