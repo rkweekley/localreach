@@ -235,6 +235,18 @@ def test_csv_guards_formulas_in_identity_columns(client):
     assert not any(n.startswith("=") for n in names), "no cell may begin a formula"
 
 
+def test_csv_guards_leading_minus_formulas(client):
+    """A leading minus can still start a formula; it must get the same apostrophe."""
+    ws = _workspace(client, "exp-ws-formula-minus")
+    _lead(client, ws, prospect_name="-2+3+cmd|' /C calc'!A0")
+
+    csv_text = client.get(f"/api/leads/export.csv?workspace_id={ws}").text.lstrip("\ufeff")
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+    names = [x["business"] for x in rows]
+    assert any(n.startswith("'-2+3+cmd") for n in names), names
+    assert not any(n.startswith("-") for n in names), "no cell may begin a minus formula"
+
+
 def test_export_is_scoped_to_the_workspace_asked_for(client):
     mine = _workspace(client, "exp-ws-mine")
     theirs = _workspace(client, "exp-ws-theirs")

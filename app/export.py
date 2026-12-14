@@ -163,7 +163,7 @@ def _cell(value) -> str:
     the wrong trade.
     """
     text = "" if value is None else str(value)
-    if text[:1] in ("=", "+", "@", "\t", "\r"):
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + text
     return text
 
