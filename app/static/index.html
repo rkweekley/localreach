@@ -198,6 +198,14 @@
     .h{flex-wrap:wrap;gap:8px}
     .topbar{padding:10px 12px;flex-wrap:wrap}
   }
+  @media print{
+    body{background:#fff;color:#000}
+    .shell{display:block;height:auto}
+    .rail,.topbar,.no-print{display:none!important}
+    .content{padding:0;overflow:visible}
+    .panel,.card{border-color:#ccc;background:#fff;color:#000}
+    .muted,p,.k{color:#333}
+  }
 </style>
 </head>
 <body>
@@ -227,6 +235,7 @@
       <button data-view="sequences"><span class="ico">⇉</span> Sequences</button>
       <button data-view="outbox"><span class="ico">✉</span> Outbox</button>
       <button data-view="voice"><span class="ico">✎</span> Voice</button>
+      <button data-view="report"><span class="ico">▤</span> Report</button>
     </nav>
     <div class="rail-foot">
       <div id="footSender">—</div>
@@ -283,7 +292,7 @@ const state = {
   inbox: { intent: "", unread: false, unreadTotal: 0 },
 };
 
-const VIEWS = ["overview", "inbox", "leads", "research", "sequences", "outbox", "voice"];
+const VIEWS = ["overview", "inbox", "leads", "research", "sequences", "outbox", "voice", "report"];
 
 /* ---------------- transport ---------------- */
 async function api(path, opts = {}) {
@@ -458,6 +467,7 @@ async function render() {
     [...$("#nav").children].forEach((x) => x.classList.toggle("on", x.dataset.view === state.view));
     syncUrl();
     if (state.view === "overview") await viewOverview(v);
+    else if (state.view === "report") await viewReport(v);
     else if (state.view === "inbox") await viewInbox(v);
     else if (state.view === "leads") await viewLeads(v);
     else if (state.view === "research") await viewResearch(v);
@@ -687,6 +697,71 @@ async function viewInbox(v) {
     syncUrl();
     await loadInbox();
   }
+}
+
+/* ---------------- client report ---------------- */
+// The printable delivery report. It renders the JSON from /api/report and
+// nothing else: the server owns the numbers, and the print stylesheet hides the
+// operator chrome so the browser's Print dialog produces the client artifact.
+async function viewReport(v) {
+  const d = await api("/api/report/" + encodeURIComponent(state.ws));
+  const pct = (n) => (n === null || n === undefined) ? "n/a" : Number(n).toFixed(1) + "%";
+  const period = d.period.start + " → " + d.period.end;
+  const signalRows = (d.top_signals || []).map((s) =>
+    '<div class="row" style="justify-content:flex-start;align-items:flex-start;gap:10px">' +
+      '<span class="pill">' + esc(s.kind) + '</span>' +
+      '<div><div>' + esc(s.title) + '</div>' +
+      '<div class="muted" style="font-size:12px">' + esc(s.business_name || "") +
+        (s.detail ? ' · ' + esc(s.detail) : "") + '</div></div></div>').join("");
+  const actionRows = (d.next_actions || []).map((a) =>
+    '<div style="margin-bottom:8px"><div>' + esc(a.title) + '</div>' +
+      '<div class="muted" style="font-size:12px">' + esc(a.detail) + '</div></div>').join("");
+  const runRows = (d.campaigns_run && d.campaigns_run.runs || []).map((r) =>
+    '<div class="row" style="justify-content:space-between;border-top:1px solid var(--line);padding:7px 0">' +
+      '<span>' + esc(r.campaign_name) + '</span>' +
+      '<span class="muted">' + esc(r.status) + ' · ' + dt(r.started_at) + '</span></div>').join("");
+  const leadRows = (d.leads_delivered && d.leads_delivered.leads || []).map((l) =>
+    '<div class="row" style="justify-content:space-between;border-top:1px solid var(--line);padding:7px 0">' +
+      '<span>' + esc(l.business_name) + '</span>' +
+      '<span class="muted">' + esc(l.fit || l.status || "") + ' · ' + dt(l.created_at) + '</span></div>').join("");
+  const reportTiles = [
+    card("Campaigns run", nfmt(d.campaigns_run.count), nfmt(d.campaigns_run.distinct_campaigns) + " distinct"),
+    card("Prospects discovered", nfmt(d.prospects_discovered), "new to this workspace"),
+    card("Leads delivered", nfmt(d.leads_delivered.count), "promoted to the client"),
+    card("Emails sent", nfmt(d.emails_sent), "outbound in period"),
+    card("Replies", nfmt(d.emails_replied), "inbound in period"),
+    card("Reply rate", pct(d.reply_rate), "replies ÷ sends"),
+  ].join("");
+  v.innerHTML =
+    '<div class="report">' +
+      '<div class="h no-print"><div><h2>Client report</h2><p>Branded delivery summary for ' +
+        esc(d.workspace.name) + '.</p></div>' +
+        '<button class="btn sm" id="repPrint">Print / Save PDF</button></div>' +
+      '<div class="panel" style="padding:24px">' +
+        '<div class="row" style="justify-content:space-between;align-items:flex-start">' +
+          '<div><div class="muted" style="font-size:12px">' + esc(d.brand.label) + '</div>' +
+            '<h2 style="margin:4px 0 2px">Delivery report</h2>' +
+            '<div>' + esc(d.workspace.name) + '</div>' +
+            '<div class="muted" style="font-size:12px">' + esc(period) + '</div></div>' +
+          '<div class="pill">' + esc(d.brand.provider) + '</div>' +
+        '</div>' +
+        (!d.has_data
+          ? '<div class="empty" style="margin-top:20px">' + esc(d.message || "No activity in the selected period.") + '</div>'
+          : '<div class="grid cards" style="margin-top:20px">' + reportTiles + '</div>' +
+            '<div class="grid" style="margin-top:16px">' +
+              '<div class="panel"><div class="panel-h"><h3>Campaigns</h3></div><div class="panel-b">' +
+                (runRows || '<div class="muted">No campaign runs in this period.</div>') + '</div></div>' +
+              '<div class="panel"><div class="panel-h"><h3>Leads delivered</h3></div><div class="panel-b">' +
+                (leadRows || '<div class="muted">No leads delivered in this period.</div>') + '</div></div>' +
+            '</div>' +
+            '<div class="panel" style="margin-top:16px"><div class="panel-h"><h3>Top signals</h3></div>' +
+              '<div class="panel-b" style="display:grid;gap:10px">' +
+                (signalRows || '<div class="muted">No signals recorded in this period.</div>') + '</div></div>' +
+            '<div class="panel" style="margin-top:16px"><div class="panel-h"><h3>Next actions</h3></div>' +
+              '<div class="panel-b">' +
+                (actionRows || '<div class="muted">No action is pending for this period.</div>') + '</div></div>') +
+      '</div></div>';
+  $("#repPrint").onclick = () => window.print();
 }
 
 /* ---------------- overview ---------------- */

@@ -151,12 +151,12 @@ def _seed(ws: str, messages: list[dict], biz: str | None = None,
     return ids
 
 
-def test_inbox_is_the_seventh_view_and_reachable_from_the_nav():
+def test_inbox_is_reachable_from_the_nav_and_report_is_an_eighth_view():
     html = INDEX.read_text()
     nav = re.search(r'<nav class="nav" id="nav">(.*?)</nav>', html, re.S)
     assert nav, "nav block not found - the rail markup changed"
     views = re.findall(r'data-view="([a-z]+)"', nav.group(1))
-    assert views == ["overview", "inbox", "leads", "research", "sequences", "outbox", "voice"], views
+    assert views == ["overview", "inbox", "leads", "research", "sequences", "outbox", "voice", "report"], views
     # Registered the same way as the other six: a nav button, a render branch,
     # and membership in the VIEWS list the router falls through.
     assert 'id="navInbox"' in nav.group(1)
