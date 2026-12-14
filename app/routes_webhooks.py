@@ -57,8 +57,11 @@ def _workspace_for(conn, email: str) -> str | None:
     ).fetchone()
     if row:
         return row["workspace_id"]
-    row = conn.execute("SELECT id FROM workspaces ORDER BY created_at LIMIT 1").fetchone()
-    return row["id"] if row else None
+    # No tenant has any claim on this address. Returning the oldest workspace
+    # would file a stranger's reply (or bounce) under a company that never
+    # mailed them — with more than one workspace, that is cross-tenant
+    # contamination. The caller decides how to drop the event.
+    return None
 
 
 def _candidate_workspaces(conn, email: str) -> list[str]:
@@ -140,7 +143,15 @@ async def inbound(request: Request) -> dict:
     try:
         wid = _workspace_for(conn, from_email)
         if not wid:
-            raise HTTPException(500, "no workspace configured")
+            # Drop the event instead of attributing it to an arbitrary tenant.
+            # Return 200 so Mailgun does not retry forever; the reason is logged
+            # for an operator to inspect.
+            log.warning("inbound dropped: no workspace owns sender", extra={
+                "extra_fields": {"from": from_email, "reason": "unattributed_workspace"}})
+            conn.rollback()
+            return {"ok": True, "dropped": True, "reason": "unattributed_workspace",
+                    "intent": intent, "confidence": confidence,
+                    "sequences_stopped": 0, "suppressed": False}
 
         contact = conn.execute("SELECT * FROM contacts WHERE email = ?", (from_email,)).fetchone()
         contact_id = contact["id"] if contact else None
@@ -220,9 +231,14 @@ async def events(request: Request) -> dict:
                 paused.append(seen["paused"])
             if recipient:
                 wid = _workspace_for(conn, recipient)
-                if etype == "failed" and severity == "permanent":
-                    if wid:
-                        compliance.add_suppression(wid, recipient, "hard_bounce", conn=conn)
+                if not wid:
+                    # Deliverability still counts the event (it is domain-level),
+                    # but suppression/enrollment writes need an owning tenant.
+                    log.info("event skipped tenant writes: unattributed recipient", extra={
+                        "extra_fields": {"recipient": recipient, "event": etype,
+                                         "reason": "unattributed_workspace"}})
+                elif etype == "failed" and severity == "permanent":
+                    compliance.add_suppression(wid, recipient, "hard_bounce", conn=conn)
                     conn.execute(
                         """UPDATE enrollments SET status='bounced', stopped_reason='hard_bounce',
                            next_send_at=NULL WHERE contact_id IN
@@ -231,11 +247,10 @@ async def events(request: Request) -> dict:
                     )
                 elif etype in {"complained", "unsubscribed"}:
                     # complained -> global (they marked us spam: never mail again, any tenant)
-                    if wid:
-                        compliance.add_suppression(
-                            wid, recipient, etype,
-                            scope="global" if etype == "complained" else "workspace", conn=conn,
-                        )
+                    compliance.add_suppression(
+                        wid, recipient, etype,
+                        scope="global" if etype == "complained" else "workspace", conn=conn,
+                    )
                     conn.execute(
                         """UPDATE enrollments SET status='unsubscribed', next_send_at=NULL
                            WHERE contact_id IN (SELECT id FROM contacts WHERE email = ?)
