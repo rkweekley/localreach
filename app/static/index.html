@@ -2028,6 +2028,26 @@ async function loadSequences() {
 }
 const stat = (n, label) => '<div><div class="strong" style="font-size:18px">' + nfmt(n) + '</div><div class="muted" style="font-size:11.5px">' + esc(label) + "</div></div>";
 
+const CHANNEL_LABELS = {call: "Call", linkedin: "LinkedIn"};
+
+// A call or LinkedIn step has no subject to show, so it is labelled by its
+// channel instead of rendering "(no subject)".
+const stepLabel = (s) => {
+  const ch = String(s.channel || "email").toLowerCase();
+  if (ch !== "email") return CHANNEL_LABELS[ch] || (ch.charAt(0).toUpperCase() + ch.slice(1));
+  return s.subject_template || "(no subject)";
+};
+
+// "not sent yet" rather than "0%" on a step that has never gone out: a zero
+// denominator is missing data, not a failing rate.
+const stepCounts = (s) => {
+  if (!s.sent) return "not sent yet";
+  const rate = (s.reply_rate === null || s.reply_rate === undefined)
+    ? "n/a" : (Number(s.reply_rate) * 100).toFixed(1) + "%";
+  return nfmt(s.sent) + " sent · " + nfmt(s.replies) + (s.replies === 1 ? " reply" : " replies") +
+    " · " + rate + " reply rate";
+};
+
 async function openSequence(id) {
   let d;
   try { d = await api("/api/sequences/" + encodeURIComponent(id) + "/detail"); } catch (err) { return toast(err.message, "bad"); }
@@ -2036,8 +2056,9 @@ async function openSequence(id) {
       '<span class="pill info">' + esc(d.send_window) + "</span>" +
       '<span class="pill ' + (d.stop_on_reply ? "ok" : "warn") + '">stop on reply: ' + (d.stop_on_reply ? "on" : "off") + "</span></div>" +
     '<div class="steps">' + d.steps.map((s) => '<div class="step"><div class="step-h"><span class="n">' + s.step_order + "</span>" +
-      '<span class="strong">' + esc(s.subject_template || "(no subject)") + "</span>" +
-      '<span class="pill">' + esc(s.channel) + (s.delay_days ? " · +" + s.delay_days + "d" : "") + "</span></div>" +
+      '<span class="strong">' + esc(stepLabel(s)) + "</span>" +
+      '<span class="pill">' + esc(s.channel) + (s.delay_days ? " · +" + s.delay_days + "d" : "") + "</span>" +
+      '<span class="muted" style="font-size:12px;margin-left:auto">' + esc(stepCounts(s)) + "</span></div>" +
       "<pre>" + esc(s.body_template || "") + "</pre></div>").join("") + "</div>" +
     '<div class="row" style="margin-top:12px"><span class="muted">' +
       Object.entries(d.enrollment_status || {}).map(([k, v]) => esc(k) + ": " + v).join(" · ") || "no enrollments" + "</span></div>",
