@@ -116,22 +116,30 @@ Return ONLY this JSON object, no prose, no code fence:
 {{"profile": {{"business_name": "", "what_they_do": "", "industry": "", "customers": "", "service_area": "", "talking_point": "", "services": [], "differentiators": [], "emails": [], "phones": [], "icp": "", "buying_signals": [], "url": "https://{domain}", "domain": "{domain}"}}, "leads": [{{"name": "", "domain": "", "why_now": "", "signal_kind": "hiring|permit|expansion|review|rfp|license|news|social|other", "signal_detail": "", "signal_source": "https://...", "contact_hint": "", "fit": 80, "email": {{"subject": "", "body": ""}}}}], "draft": {{"subject": "", "body": "", "grounded_on": ""}}}}"""
 
 
-ENRICH_PROMPT = """You are a contact researcher. Find how to reach a business so a salesperson can make a first contact. Do not write an email; find their contact details.
+ENRICH_PROMPT = """You are an OSINT contact researcher. Find a real, reachable contact for a business so a salesperson can make first contact: a phone, an email, or a named decision-maker. Work the steps in order; a phone you actually saw beats an email you are guessing at.
 
 Business name: {name}
 City / state: {city}
 
-Search the web for this exact business. Find, in this order of value:
-1. Their official website (the real domain they control).
-2. A phone number a human can dial.
-3. A direct email address — a real person's or a real office inbox. Never guess an address from a name pattern.
-4. The owner / office manager / decision-maker's name and title, only if you actually read it somewhere.
+STEP 1 - Official website. Search: "{name}" "{city}" official site  (or "{name}" "{city}"). The real domain they control.
+
+STEP 2 - Facebook / social. Rural churches and small shops often have ONLY a Facebook page. Search: site:facebook.com "{name}"  and  "{name}" facebook. A phone or email on their own page is real.
+
+STEP 3 - Directories. Phones live here. Search any of: "{name}" yellowpages  /  "{name}" manta  /  "{name}" bbb  /  "{name}" chamber of commerce  /  "{name}" yelp  /  "{name}" google maps. A directory listing's phone number is real.
+
+STEP 4 - State/professional registry. If this is a licensed practice (medical, dental, law, accounting, veterinary, pharmacy, funeral), search: "{name}" license  or  "{name}" board  or  "{name}" registry. State licence pages list address + phone, sometimes email.
+
+STEP 5 - News / bulletins / church directory. Search: "{name}" "@"  or  "{name}" email  or  "{name}" "contact us". Local news, church bulletins and community calendars often print a real contact email.
+
+STEP 6 - WHOIS / RDAP. If you found a domain but no email, look up the registrant (run `whois <domain>` in the terminal, or fetch https://rdap.org/domain/<domain>). Report a registrant email only if it is actually shown (many are privacy-redacted now).
+
+STEP 7 - Verified email pattern (last resort). Once you have the real domain, you may report info@<domain> or office@<domain> ONLY if you saw that exact address printed somewhere (their site, Facebook, a directory, a news article). Never invent a firstname.lastname@domain guess.
 
 Rules:
-- Only report what you actually read on a page. Never invent a website, phone, email, or name.
-- A phone or email on the business's OWN site, their own Facebook page, or an official directory (chamber of commerce, state licence, BBB) is real. A random lead-aggregator is not.
-- Rural churches and small shops often have no website at all. If you cannot find one, set found=false and put whatever you DID find (a Facebook page, a directory listing, a phone) in notes — that is still useful.
-- Work fast: cap yourself at 6 lookups. One real number beats five guesses.
+- Report ONLY what you actually read on a page. Never invent a website, phone, email, or name - leave the field empty if you could not confirm it.
+- A phone/email on the business's own site, their own Facebook page, an official directory, or a state licence page is real. A random lead-aggregator that scrapes others is not.
+- If the business has no web presence at all, put what you DID find (a Facebook page, a directory phone, or "nothing") in notes and set found accordingly - that is still useful signal.
+- Cap yourself at 12 lookups.
 
 Return ONLY this JSON object, no prose, no code fence:
 {{"profile": {{"business_name": "", "website": "", "domain": "", "phone": "", "email": "", "contact_name": "", "contact_role": "", "found": true, "evidence": "", "notes": ""}}}}"""
