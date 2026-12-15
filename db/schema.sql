@@ -568,6 +568,7 @@ CREATE TABLE IF NOT EXISTS campaign_prospects (
   breakdown     TEXT,               -- json {component: {points, max, reason, basis}}
   signal_count  INTEGER NOT NULL DEFAULT 0,
   status        TEXT NOT NULL DEFAULT 'new',  -- new|qualified|rejected|promoted
+  notes         TEXT,               -- free-text human note from the review UI
   client_lead_id TEXT REFERENCES client_leads(id),
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,

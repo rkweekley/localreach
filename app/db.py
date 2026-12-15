@@ -151,6 +151,11 @@ _MIGRATIONS: list[tuple[str, str, str]] = [
     ("research_queue", "campaign_id", "TEXT"),
     ("research_queue", "business_id", "TEXT"),
     ("research_queue", "payload", "TEXT"),
+    # Free-text note on a campaign prospect, written by a human reviewing the
+    # discovery output (ProspectPatch.notes). _PROSPECT_SELECT reads it and
+    # update_prospect writes it, but the column never made it into schema.sql,
+    # so it is added to pre-existing databases here.
+    ("campaign_prospects", "notes", "TEXT"),
     # --- contact provenance ledger (LR-01) -----------------------------------
     # A contact is only as good as the story behind it. These four columns say
     # where the row came from, the page that printed it, how sure we are, and
