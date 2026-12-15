@@ -342,6 +342,9 @@ CREATE TABLE IF NOT EXISTS research_queue (
   status        TEXT NOT NULL DEFAULT 'pending',  -- pending | claimed | done | error
   attempts      INTEGER NOT NULL DEFAULT 0,
   business_id   TEXT REFERENCES businesses(id),
+  kind          TEXT NOT NULL DEFAULT 'client', -- client (research a client's site) | enrich (find a prospect's contacts)
+  campaign_id   TEXT REFERENCES campaigns(id),
+  payload       TEXT,                  -- JSON, e.g. {name, city, state} for enrich
   profile       TEXT,                  -- JSON research payload from the worker
   draft         TEXT,                  -- JSON {subject, body, grounded_on}
   error         TEXT,

@@ -116,6 +116,27 @@ Return ONLY this JSON object, no prose, no code fence:
 {{"profile": {{"business_name": "", "what_they_do": "", "industry": "", "customers": "", "service_area": "", "talking_point": "", "services": [], "differentiators": [], "emails": [], "phones": [], "icp": "", "buying_signals": [], "url": "https://{domain}", "domain": "{domain}"}}, "leads": [{{"name": "", "domain": "", "why_now": "", "signal_kind": "hiring|permit|expansion|review|rfp|license|news|social|other", "signal_detail": "", "signal_source": "https://...", "contact_hint": "", "fit": 80, "email": {{"subject": "", "body": ""}}}}], "draft": {{"subject": "", "body": "", "grounded_on": ""}}}}"""
 
 
+ENRICH_PROMPT = """You are a contact researcher. Find how to reach a business so a salesperson can make a first contact. Do not write an email; find their contact details.
+
+Business name: {name}
+City / state: {city}
+
+Search the web for this exact business. Find, in this order of value:
+1. Their official website (the real domain they control).
+2. A phone number a human can dial.
+3. A direct email address — a real person's or a real office inbox. Never guess an address from a name pattern.
+4. The owner / office manager / decision-maker's name and title, only if you actually read it somewhere.
+
+Rules:
+- Only report what you actually read on a page. Never invent a website, phone, email, or name.
+- A phone or email on the business's OWN site, their own Facebook page, or an official directory (chamber of commerce, state licence, BBB) is real. A random lead-aggregator is not.
+- Rural churches and small shops often have no website at all. If you cannot find one, set found=false and put whatever you DID find (a Facebook page, a directory listing, a phone) in notes — that is still useful.
+- Work fast: cap yourself at 6 lookups. One real number beats five guesses.
+
+Return ONLY this JSON object, no prose, no code fence:
+{{"profile": {{"business_name": "", "website": "", "domain": "", "phone": "", "email": "", "contact_name": "", "contact_role": "", "found": true, "evidence": "", "notes": ""}}}}"""
+
+
 def log(msg: str) -> None:
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
@@ -222,8 +243,9 @@ def extract_json(text: str) -> dict:
     raise ValueError("no JSON object with a 'profile' key in the agent output")
 
 
-def research_with_agent(domain: str) -> dict:
+def research_with_agent(domain: str, prompt: str | None = None) -> dict:
     """One agent turn. A draining gateway is a restart, not a failure - retry it."""
+    prompt = prompt or PROMPT.format(domain=domain)
     last = ""
     for attempt, pause in enumerate((0, 20, 45), start=1):
         if pause:
@@ -231,7 +253,7 @@ def research_with_agent(domain: str) -> dict:
             time.sleep(pause)
         started = time.time()
         proc = subprocess.run(
-            [HERMES, "-z", PROMPT.format(domain=domain)],
+            [HERMES, "-z", prompt],
             capture_output=True, text=True, timeout=TIMEOUT,
         )
         took = round(time.time() - started, 1)
@@ -246,7 +268,49 @@ def research_with_agent(domain: str) -> dict:
     raise RuntimeError(last or "agent failed")
 
 
+def _handle_enrich(item: dict) -> None:
+    qid = item["id"]
+    payload = item.get("payload") or {}
+    name = (payload.get("name") or "").strip()
+    city = " ".join(x for x in [payload.get("city"), payload.get("state")] if x)
+    label = f"{name} {city}".strip() or item.get("domain") or "?"
+    log(f"enrich {qid} {label}")
+    progress(qid, "reading", f"searching for {label}")
+    ticker = Ticker(qid, "reading", f"searching for {label}")
+    ticker.start()
+    try:
+        result = research_with_agent(label, prompt=ENRICH_PROMPT.format(name=name, city=city))
+    except subprocess.TimeoutExpired:
+        ticker.stop()
+        if not DRY_RUN:
+            call("POST", f"/api/research/queue/{qid}/complete",
+                 {"status": "error", "error": f"agent timed out after {TIMEOUT}s"})
+        log(f"{label}: timed out")
+        return
+    except Exception as exc:  # noqa: BLE001 - reported to the queue, not raised
+        ticker.stop()
+        if not DRY_RUN:
+            call("POST", f"/api/research/queue/{qid}/complete",
+                 {"status": "error", "error": str(exc)})
+        log(f"{label}: failed - {exc}")
+        return
+    ticker.stop()
+    progress(qid, "saving", "storing contact info")
+    profile = result.get("profile") or {}
+    profile["used_llm"] = True
+    log(f"{label}: found={profile.get('found')} website={profile.get('website')}"
+        f" phone={profile.get('phone')} email={profile.get('email')}")
+    if DRY_RUN:
+        log(f"{label}: DRY_RUN=1, not writing back")
+        return
+    done = call("POST", f"/api/research/queue/{qid}/complete", {"status": "done", "profile": profile})
+    log(f"{label}: written back, status={done['item']['status']}")
+
+
 def handle_item(item: dict) -> None:
+    if item.get("kind") == "enrich":
+        _handle_enrich(item)
+        return
     qid, domain = item["id"], item["domain"]
     log(f"claim {qid} {domain}")
     progress(qid, "reading", f"the agent is reading {domain}")

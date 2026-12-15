@@ -1022,7 +1022,11 @@ WORKER_ALIVE_S = int(os.getenv("WORKER_ALIVE_S", "180"))
 
 class QueueIn(BaseModel):
     workspace_id: str
-    url: str
+    url: str | None = None
+    kind: str = "client"       # "client" (research a client's own site) | "enrich" (find a prospect's contacts)
+    business_id: str | None = None
+    campaign_id: str | None = None
+    payload: dict | None = None  # enrich: {name, city, state} — read from business when absent
     requested_by: str | None = None
 
 
@@ -1063,7 +1067,7 @@ def _seconds_since(ts: str | None) -> int | None:
 
 def _queue_item(row: Any) -> dict:
     data = dict(row)
-    for key in ("profile", "draft"):
+    for key in ("profile", "draft", "payload"):
         raw = data.get(key)
         if raw:
             try:
@@ -1213,15 +1217,38 @@ def requeue_item(qid: str, force: bool = False) -> dict:
 def enqueue_research(body: QueueIn, request: Request) -> dict:
     """Hand a domain to the Hermes agent. Idempotent while an item is open."""
     _throttle(request)
-    try:
-        _url, domain = research.normalize_url(body.url)
-    except research.ResearchError as exc:
-        raise HTTPException(422, str(exc)) from exc
+    kind = (body.kind or "client").strip().lower()
+    if kind not in ("client", "enrich"):
+        raise HTTPException(422, "kind must be 'client' or 'enrich'")
 
     conn = connect()
     try:
         if not conn.execute("SELECT 1 FROM workspaces WHERE id = ?", (body.workspace_id,)).fetchone():
             raise HTTPException(404, "workspace not found")
+        if kind == "enrich":
+            if not body.business_id:
+                raise HTTPException(422, "kind='enrich' requires business_id")
+            biz = conn.execute(
+                "SELECT name, city, state FROM businesses WHERE id = ?", (body.business_id,)
+            ).fetchone()
+            if not biz:
+                raise HTTPException(404, "business not found")
+            name = biz["name"] or ""
+            city = " ".join(x for x in [biz["city"], biz["state"]] if x)
+            # The domain column is NOT NULL and the worker treats it as the search
+            # term; for enrich it carries "<name> <city> <state>", not a URL.
+            domain = " ".join(x for x in [name, city] if x).strip()
+            if not domain:
+                raise HTTPException(422, "business has no name to search")
+            payload = body.payload or {"name": name, "city": biz["city"], "state": biz["state"]}
+        else:
+            if not body.url:
+                raise HTTPException(422, "url is required for kind='client'")
+            try:
+                _url, domain = research.normalize_url(body.url)
+            except research.ResearchError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            payload = None
         open_row = conn.execute(
             "SELECT * FROM research_queue WHERE workspace_id = ? AND domain = ?"
             " AND status IN ('pending','claimed') ORDER BY requested_at DESC LIMIT 1",
@@ -1257,9 +1284,11 @@ def enqueue_research(body: QueueIn, request: Request) -> dict:
             }
         qid = new_id()
         conn.execute(
-            "INSERT INTO research_queue (id, workspace_id, domain, status, requested_by, requested_at)"
-            " VALUES (?,?,?, 'pending', ?, ?)",
-            (qid, body.workspace_id, domain, body.requested_by, utcnow()),
+            "INSERT INTO research_queue (id, workspace_id, domain, kind, business_id, campaign_id,"
+            " payload, status, requested_by, requested_at)"
+            " VALUES (?,?,?,?,?,?,?, 'pending', ?, ?)",
+            (qid, body.workspace_id, domain, kind, body.business_id, body.campaign_id,
+             json.dumps(payload) if payload else None, body.requested_by, utcnow()),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM research_queue WHERE id = ?", (qid,)).fetchone()
@@ -1343,6 +1372,81 @@ def claim_queue(body: ClaimIn) -> dict:
     return {"claimed": claimed, "count": len(claimed)}
 
 
+def _complete_enrich(conn, row, profile, now) -> str:
+    """Store contact info the agent found for a prospect. No client, no leads."""
+    bid = row["business_id"]
+    website = (profile.get("website") or "").strip()
+    domain = (profile.get("domain") or "").strip()
+    phone = (profile.get("phone") or "").strip()
+    email = (profile.get("email") or "").strip()
+    name = (profile.get("contact_name") or "").strip()
+    role = (profile.get("contact_role") or "").strip()
+
+    parts: list[str] = []
+    if bid:
+        conn.execute(
+            "UPDATE businesses SET website = COALESCE(NULLIF(website,''), ?),"
+            " domain = COALESCE(NULLIF(domain,''), ?), phone = COALESCE(NULLIF(phone,''), ?),"
+            " enriched_at = ?, updated_at = ? WHERE id = ?",
+            (website or None, domain or None, phone or None, now, now, bid),
+        )
+
+    if bid and (email or phone or name):
+        cid = None
+        if email:
+            existing = conn.execute(
+                "SELECT id, business_id FROM contacts WHERE email = ?", (email,)
+            ).fetchone()
+            if existing is not None and existing["business_id"] == bid:
+                cid = existing["id"]
+            elif existing is None:
+                cid = new_id()
+                first = not conn.execute(
+                    "SELECT 1 FROM contacts WHERE business_id = ? LIMIT 1", (bid,)
+                ).fetchone()
+                conn.execute(
+                    "INSERT INTO contacts (id, business_id, email, email_status, email_source,"
+                    " source, is_primary, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (cid, bid, email, "unverified", "website", "agent", 1 if first else 0, now),
+                )
+                parts.append("email")
+        if (phone or name) and cid is None:
+            existing = conn.execute(
+                "SELECT id FROM contacts WHERE business_id = ? AND COALESCE(phone,'')=''"
+                " ORDER BY created_at LIMIT 1", (bid,)).fetchone() or conn.execute(
+                "SELECT id FROM contacts WHERE business_id = ? ORDER BY created_at LIMIT 1", (bid,)).fetchone()
+            if existing is not None:
+                cid = existing["id"]
+            else:
+                cid = new_id()
+                conn.execute(
+                    "INSERT INTO contacts (id, business_id, created_at) VALUES (?,?,?)",
+                    (cid, bid, now),
+                )
+        if cid is not None:
+            if phone:
+                conn.execute(
+                    "UPDATE contacts SET phone = COALESCE(NULLIF(phone,''), ?),"
+                    " phone_source = COALESCE(NULLIF(phone_source,''), 'website_text') WHERE id = ?",
+                    (phone, cid),
+                )
+                parts.append("phone")
+            if name:
+                conn.execute(
+                    "UPDATE contacts SET full_name = COALESCE(NULLIF(full_name,''), ?),"
+                    " title = COALESCE(NULLIF(title,''), ?) WHERE id = ?",
+                    (name, role or None, cid),
+                )
+
+    note = ", ".join(dict.fromkeys(parts)) or ("no contact found" if not profile.get("found") else "found")
+    conn.execute(
+        "UPDATE research_queue SET status = 'done', business_id = ?, profile = ?,"
+        " error = NULL, finished_at = ?, progress_stage = 'done', progress_note = ?, progress_at = ? WHERE id = ?",
+        (bid, json.dumps(profile), now, note, now, row["id"]),
+    )
+    return note
+
+
 @router.post("/research/queue/{qid}/complete")
 def complete_queue(qid: str, body: CompleteIn) -> dict:
     """Worker side: store the lead, the draft, or the failure reason."""
@@ -1356,7 +1460,9 @@ def complete_queue(qid: str, body: CompleteIn) -> dict:
 
         now = utcnow()
         profile = body.profile or {}
-        if body.status == "done" and not (profile.get("business_name") or profile.get("name")):
+        if body.status == "done" and row["kind"] == "enrich":
+            _complete_enrich(conn, row, profile, now)
+        elif body.status == "done" and not (profile.get("business_name") or profile.get("name")):
             conn.execute(
                 "UPDATE research_queue SET status = 'error',"
                 " error = 'the worker returned no company name', finished_at = ?,"
