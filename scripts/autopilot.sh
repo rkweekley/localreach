@@ -127,7 +127,8 @@ RULES — these are not suggestions:
        gh pr merge <n> --squash --delete-branch
    Then PROVE it: gh pr view <n> --json state  must say MERGED.
 8. After a confirmed merge: git checkout main && git pull --ff-only,
-   comment the merge sha on issue #$ISSUE_NUM, add label auto:done, remove auto:running.
+   comment the merge sha on issue #$ISSUE_NUM, add label auto:done, remove auto:running,
+   then close the issue: gh issue close $ISSUE_NUM --comment "Merged in <pr> (see merge sha above)".
 9. NEVER: deploy to production, send real email (DRY_RUN stays 1), read or print a secret,
    integrate a paid vendor, accept any terms, force-push main, or merge a red branch.
 
@@ -165,9 +166,20 @@ PROMPT
             exit 1
         fi
 
-        gh issue comment "$ISSUE_NUM" --body "Autopilot finished an iteration but the issue is still open. Next run will pick it up unless it is labelled \`auto:blocked\`." >/dev/null 2>&1
-        gh issue edit "$ISSUE_NUM" --remove-label auto:running --add-label auto:ready >/dev/null 2>&1
-        exit 0
+        # The agent labelled auto:done (it thinks it merged) but the close step
+        # did not land. Self-heal: close it ourselves when main actually advanced
+        # past HEAD_SHA this iteration — that is the real proof a merge happened.
+        if [[ "$LABELS" == *auto:done* ]] && [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            log "$ISSUE_ID merged (auto:done) but left open — closing it."
+            gh issue edit "$ISSUE_NUM" --remove-label auto:ready,auto:running >/dev/null 2>&1
+            gh issue close "$ISSUE_NUM" --comment "Closed by the autopilot loop: PR merged and main advanced past \`$HEAD_SHA\`." >/dev/null 2>&1
+        else
+            # No completion signal (no auto:done, or main did not move) — re-queue
+            # cleanly for the next run instead of guessing.
+            gh issue comment "$ISSUE_NUM" --body "Autopilot finished an iteration but the issue is still open and not marked done. Next run will pick it up unless it is labelled \`auto:blocked\`." >/dev/null 2>&1
+            gh issue edit "$ISSUE_NUM" --remove-label auto:running,auto:done --add-label auto:ready >/dev/null 2>&1
+            exit 0
+        fi
     fi
 
     log "$ISSUE_ID closed. Next iteration."
