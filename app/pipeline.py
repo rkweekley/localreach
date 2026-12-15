@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import time
+import math
 
 from . import db, geo, signals as signalmod, taxonomy
 from .prospect_score import score_prospect
@@ -76,6 +77,13 @@ def _progress(conn, campaign_id: str, stage: str, note: str, pct: int, **extra) 
         conn.rollback()
 
 
+def _close_km(lat1, lng1, lat2, lng2, km) -> bool:
+    """Rough equirectangular distance; accurate to metres at this latitude."""
+    dlat = abs(lat1 - lat2)
+    dlng = abs(lng1 - lng2) * math.cos(math.radians((lat1 + lat2) / 2))
+    return math.hypot(dlat, dlng) * 111.0 <= km
+
+
 def find_business(conn, row: dict) -> str | None:
     """Locate an existing businesses row by strongest available identity.
 
@@ -95,12 +103,36 @@ def find_business(conn, row: dict) -> str | None:
     norm = db.norm_company(name)
     city = (row.get("city") or "").strip().lower()
     postal = (row.get("postal_code") or "").strip()
-    cur = conn.execute(
-        "SELECT id, name, city, postal_code FROM businesses WHERE lower(city)=? OR postal_code=?",
-        (city, postal))
-    for r in cur.fetchall():
-        if db.norm_company(r[1]) == norm:
+    lat = row.get("latitude")
+    lng = row.get("longitude")
+    if city or postal:
+        cur = conn.execute(
+            "SELECT id, name, latitude, longitude FROM businesses WHERE lower(city)=? OR postal_code=?",
+            (city, postal))
+        for r in cur.fetchall():
+            if db.norm_company(r[1]) != norm:
+                continue
+            # Same name in the same town is normally the same business, but a
+            # chain can have two branches one block apart. When both rows carry
+            # coordinates, confirm proximity before collapsing them.
+            if (lat is not None and lng is not None
+                    and r[2] is not None and r[3] is not None):
+                if _close_km(lat, lng, float(r[2]), float(r[3]), 0.3):
+                    return r[0]
+                continue
             return r[0]
+    # No city/postal to scope by. A bare name match is not enough (chains share
+    # a name), so collapse only on coordinate proximity: an OSM node + way +
+    # relation of one place land within metres of themselves.
+    if lat is not None and lng is not None:
+        cur = conn.execute(
+            "SELECT id, name, latitude, longitude FROM businesses"
+            " WHERE latitude IS NOT NULL AND longitude IS NOT NULL")
+        for r in cur.fetchall():
+            if (db.norm_company(r[1]) == norm
+                    and r[2] is not None and r[3] is not None
+                    and _close_km(lat, lng, float(r[2]), float(r[3]), 0.3)):
+                return r[0]
     return None
 
 
