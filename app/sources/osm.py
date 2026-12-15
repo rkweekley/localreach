@@ -24,6 +24,15 @@ from .base import (Candidate, SearchContext, SearchResult, Source, SourceUnavail
                    http_get, pick_list)
 
 OVERPASS = "https://overpass-api.de/api/interpreter"
+# Public Overpass instances are shared and routinely at capacity (HTTP 429/5xx).
+# Rotating across mirrors turns a single overloaded endpoint into a retry instead
+# of a silent zero-result run. The primary stays configurable via OSM_OVERPASS_URL;
+# the mirrors are fallbacks only, tried in order after the primary.
+MIRRORS = (
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.osm.ch/api/interpreter",
+)
 ATTRIBUTION = "© OpenStreetMap contributors, ODbL 1.0 (openstreetmap.org/copyright)"
 MAX_TILE_MI = 25.0          # tiles larger than this strain Overpass and time out
 MAX_TILES = 24              # politeness + budget ceiling per source call
@@ -37,6 +46,12 @@ def _overpass_url() -> str:
         return get_settings().osm_overpass_url or OVERPASS
     except Exception:
         return OVERPASS
+
+
+def _mirrors() -> list[str]:
+    """Primary first, then the public mirrors, deduplicated."""
+    primary = _overpass_url()
+    return [primary] + [m for m in MIRRORS if m != primary]
 
 
 def tiles_for(lat: float, lng: float, radius_mi: float) -> list[dict]:
@@ -185,7 +200,7 @@ class OSM(Source):
         res.queries = len(jobs)
 
         per_query_cap = max(60, min(400, int(ctx.limit) * 3))
-        url = _overpass_url()
+        mirrors = _mirrors()
         for i, job in enumerate(jobs):
             if ctx.remaining() is not None and ctx.remaining() <= 5:
                 res.limitations.append("stopped before the provider deadline; remaining tiles were not queried")
@@ -193,20 +208,26 @@ class OSM(Source):
             ctx.tick(f"OpenStreetMap tile {i + 1}/{len(jobs)} near {job.get('label') or 'centre'}",
                      int(5 + (i / max(1, len(jobs))) * 40))
             q = build_query(filters, job["lat"], job["lng"], job["radius_mi"], per_query_cap)
-            try:
-                status, body = http_get(url, data=q.encode(), timeout=QUERY_TIMEOUT_S + 15)
-            except SourceUnavailable as e:
-                res.errors.append(f"overpass: {e}")
-                if "429" in str(e) or "504" in str(e):
-                    time.sleep(PAUSE_S * 2)
-                continue
-            res.requests += 1
-            if status != 200:
-                res.errors.append(f"overpass HTTP {status}: {body[:180].decode('utf-8', 'replace')}")
+            payload_body = None
+            for mirror in mirrors:
+                try:
+                    status, body = http_get(mirror, data=q.encode(), timeout=QUERY_TIMEOUT_S + 15)
+                except SourceUnavailable as e:
+                    res.errors.append(f"overpass {mirror}: {e}")
+                    time.sleep(PAUSE_S)
+                    continue
+                res.requests += 1
+                if status == 200:
+                    payload_body = body
+                    break
+                res.errors.append(f"overpass {mirror} HTTP {status}")
+                if status not in (429, 500, 502, 503, 504):
+                    break  # non-transient: the next mirror will not help
                 time.sleep(PAUSE_S)
+            if payload_body is None:
                 continue
             try:
-                payload = json.loads(body)
+                payload = json.loads(payload_body)
             except Exception:
                 res.errors.append("overpass returned a body that was not JSON")
                 continue
