@@ -138,6 +138,7 @@ STEP 7 - Verified email pattern (last resort). Once you have the real domain, yo
 Rules:
 - Report ONLY what you actually read on a page. Never invent a website, phone, email, or name - leave the field empty if you could not confirm it.
 - A phone/email on the business's own site, their own Facebook page, an official directory, or a state licence page is real. A random lead-aggregator that scrapes others is not.
+- phone: ONLY the number, E.164 (+1XXXXXXXXXX). No notes, ranges, or "per site" text. email: ONLY the bare address, no display names.
 - If the business has no web presence at all, put what you DID find (a Facebook page, a directory phone, or "nothing") in notes and set found accordingly - that is still useful signal.
 - Cap yourself at 12 lookups.
 
