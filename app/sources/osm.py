@@ -29,9 +29,9 @@ OVERPASS = "https://overpass-api.de/api/interpreter"
 # of a silent zero-result run. The primary stays configurable via OSM_OVERPASS_URL;
 # the mirrors are fallbacks only, tried in order after the primary.
 MIRRORS = (
+    "https://overpass.osm.ch/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
-    "https://overpass.osm.ch/api/interpreter",
 )
 ATTRIBUTION = "© OpenStreetMap contributors, ODbL 1.0 (openstreetmap.org/copyright)"
 MAX_TILE_MI = 25.0          # tiles larger than this strain Overpass and time out
@@ -208,7 +208,7 @@ class OSM(Source):
             ctx.tick(f"OpenStreetMap tile {i + 1}/{len(jobs)} near {job.get('label') or 'centre'}",
                      int(5 + (i / max(1, len(jobs))) * 40))
             q = build_query(filters, job["lat"], job["lng"], job["radius_mi"], per_query_cap)
-            payload_body = None
+            payload = None
             for mirror in mirrors:
                 try:
                     status, body = http_get(mirror, data=q.encode(), timeout=QUERY_TIMEOUT_S + 15)
@@ -217,19 +217,21 @@ class OSM(Source):
                     time.sleep(PAUSE_S)
                     continue
                 res.requests += 1
-                if status == 200:
-                    payload_body = body
-                    break
-                res.errors.append(f"overpass {mirror} HTTP {status}")
-                if status not in (429, 500, 502, 503, 504):
-                    break  # non-transient: the next mirror will not help
-                time.sleep(PAUSE_S)
-            if payload_body is None:
-                continue
-            try:
-                payload = json.loads(payload_body)
-            except Exception:
-                res.errors.append("overpass returned a body that was not JSON")
+                if status != 200:
+                    res.errors.append(f"overpass {mirror} HTTP {status}")
+                    if status not in (429, 500, 502, 503, 504):
+                        break  # non-transient: the next mirror will not help
+                    time.sleep(PAUSE_S)
+                    continue
+                # A 200 can still be a public mirror's HTML status page, not JSON.
+                try:
+                    payload = json.loads(body)
+                except Exception:
+                    res.errors.append(f"overpass {mirror} returned a body that was not JSON")
+                    time.sleep(PAUSE_S)
+                    continue
+                break
+            if payload is None:
                 continue
             for el in payload.get("elements") or []:
                 cand = element_to_candidate(el, ctx.categories[0] if len(ctx.categories) == 1 else "")
